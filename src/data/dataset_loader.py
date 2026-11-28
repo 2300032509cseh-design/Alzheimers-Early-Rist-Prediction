@@ -3,6 +3,14 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Tuple, List
 
+# Import canonical feature lists from the registry so that dataset_loader
+# and all downstream modules always share the same column names.
+from src.data.feature_registry import (
+    COGNITIVE, DEMOGRAPHIC, BEHAVIORAL, CLINICAL, BIOLOGICAL,
+    FEATURE_REGISTRY, TARGET,
+)
+from src.data.feature_expansion import expand_features, get_expanded_feature_list
+
 class MHASDatasetLoader:
     """
     Data Ingestion and Harmonization Pipeline for MHAS / NIA PREPARE Challenge Data.
@@ -11,23 +19,9 @@ class MHASDatasetLoader:
     """
     def __init__(self, data_path: str = "simpleMHAS.dta"):
         self.data_path = data_path
-        self.feature_domains = {
-            "cognitive": [
-                "recuerdo1", "recuerdo2", "copiafiguras1", "copiafiguras2", 
-                "visualscan", "orientacion", "serial7"
-            ],
-            "demographic": [
-                "edad", "sexo", "educacion", "urbano", "n_res", "n_hijos_vivos"
-            ],
-            "behavioral": [
-                "cruci_rompe", "lee", "juegos_mesa", "comu_telef_comp", 
-                "voluntario", "asiste_club", "ejer_3_por_sem", "tabaco", "alcohol"
-            ],
-            "clinical": [
-                "hipertension", "diabetes", "enf_pulm", "artritis", "infarto", 
-                "embolia", "cancer", "n_sint_depr", "n_abvd", "n_aivd", "n_mov", "bmi_imp"
-            ]
-        }
+        # Use canonical lists from feature_registry; biological block added separately
+        self.feature_domains = FEATURE_REGISTRY.copy()
+        self.feature_domains.pop("biological", None)  # excluded from base splits
         
     def load_raw_data(self) -> pd.DataFrame:
         if not os.path.exists(self.data_path):
@@ -62,12 +56,19 @@ class MHASDatasetLoader:
         # Demographics
         data["edad"] = pd.to_numeric(data["edad"], errors='coerce').fillna(64.0)
         data["educacion"] = pd.to_numeric(data["educacion"], errors='coerce').fillna(4.0)
-        data["n_res"] = pd.to_numeric(data["n_res"], errors='coerce').fillna(3.0)
+        if "n_res" in data.columns:
+            data["n_res"] = pd.to_numeric(data["n_res"], errors='coerce').fillna(3.0)
+        # edo_civil (marital status) and salud (self-rated health) — in registry
+        for col in ["edo_civil", "salud"]:
+            if col in data.columns:
+                data[col] = pd.to_numeric(data[col], errors='coerce').fillna(data[col].median() if data[col].dtype != object else 3.0)
 
         # Impute missing cognitive features with median by age group
         data["age_group"] = pd.cut(data["edad"], bins=[0, 60, 70, 80, 120], labels=["<60", "60-69", "70-79", "80+"])
         for col in cog_cols:
-            data[col] = data.groupby("age_group")[col].transform(lambda x: x.fillna(x.median()))
+            if col not in data.columns:
+                continue
+            data[col] = data.groupby("age_group", observed=False)[col].transform(lambda x: x.fillna(x.median()))
             data[col] = data[col].fillna(data[col].median())
 
         # Impute clinical features
@@ -99,40 +100,79 @@ class MHASDatasetLoader:
 
         return data
 
-    def get_multimodal_splits(self, seed: int = 42) -> Dict[str, pd.DataFrame]:
+    def get_multimodal_splits(
+        self,
+        seed: int = 42,
+        include_biological: bool = False,
+        include_expanded: bool = True,
+    ) -> Dict[str, pd.DataFrame]:
+        """
+        Returns leakage-resistant 70/15/15 train/calib/test splits.
+
+        Parameters
+        ----------
+        seed               : Random seed (fixed at 42 for reproducibility).
+        include_biological : If True, add the simulated biological block
+                             (apoe_e4_dosage, ptau181, etc.) to all splits.
+                             Metrics computed on these splits are tagged
+                             as '(biological block: simulated)'.
+        """
         df = self.load_raw_data()
         processed_df = self.preprocess_data(df)
 
         # Shuffle with fixed seed for leakage prevention
         np.random.seed(seed)
         shuffled_indices = np.random.permutation(len(processed_df))
-        
+
         n_total = len(processed_df)
         n_train = int(0.70 * n_total)
         n_calib = int(0.15 * n_total)
-        
+
         train_idx = shuffled_indices[:n_train]
         calib_idx = shuffled_indices[n_train:n_train + n_calib]
-        test_idx = shuffled_indices[n_train + n_calib:]
+        test_idx  = shuffled_indices[n_train + n_calib:]
 
         train_df = processed_df.iloc[train_idx].copy().reset_index(drop=True)
         calib_df = processed_df.iloc[calib_idx].copy().reset_index(drop=True)
-        test_df = processed_df.iloc[test_idx].copy().reset_index(drop=True)
+        test_df  = processed_df.iloc[test_idx].copy().reset_index(drop=True)
 
-        all_features = (
-            self.feature_domains["cognitive"] + 
-            self.feature_domains["demographic"] + 
-            self.feature_domains["behavioral"] + 
-            self.feature_domains["clinical"]
-        )
+        # Optionally attach simulated biological block
+        if include_biological:
+            from src.data.biological_features import (
+                add_simulated_biological_block, log_transform_biomarkers
+            )
+            train_df = log_transform_biomarkers(add_simulated_biological_block(train_df, seed=42))
+            calib_df = log_transform_biomarkers(add_simulated_biological_block(calib_df, seed=43))
+            test_df  = log_transform_biomarkers(add_simulated_biological_block(test_df,  seed=44))
+
+        # Optionally apply Tier-1 feature expansion (all real MHAS columns)
+        if include_expanded:
+            train_df = expand_features(train_df)
+            calib_df = expand_features(calib_df)
+            test_df  = expand_features(test_df)
+
+        # Build feature list from registry, keeping only columns present in data
+        domains_used = ["cognitive", "demographic", "behavioral", "clinical"]
+        all_features = []
+        for domain in domains_used:
+            all_features += [f for f in self.feature_domains.get(domain, []) if f in train_df.columns]
+
+        if include_biological:
+            all_features += [f for f in BIOLOGICAL if f in train_df.columns]
+
+        # Add expanded features (deduplicated)
+        if include_expanded:
+            all_features = get_expanded_feature_list(train_df, all_features)
 
         return {
-            "train": train_df,
-            "calib": calib_df,
-            "test": test_df,
+            "train":          train_df,
+            "calib":          calib_df,
+            "test":           test_df,
             "feature_domains": self.feature_domains,
-            "all_features": all_features,
-            "target": "dementia_risk"
+            "all_features":   all_features,
+            "target":         TARGET,
+            "biological_simulated": include_biological,
+            "expanded":       include_expanded,
         }
 
 if __name__ == "__main__":

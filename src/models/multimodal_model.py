@@ -15,17 +15,28 @@ class MultimodalCalibratedModel:
     Combines Cognitive, Demographic, Behavioral/Lifestyle, and Clinical modalities.
     Fits probability calibrators on calibration partition to achieve low ECE <= 0.05.
     """
-    def __init__(self, random_state: int = 42):
+    def __init__(
+        self,
+        n_estimators: int = 200,
+        learning_rate: float = 0.03,
+        max_depth: int = 6,
+        num_leaves: int = 45,
+        subsample: float = 0.8,
+        colsample_bytree: float = 0.8,
+        min_child_samples: int = 20,
+        random_state: int = 42,
+    ):
         self.random_state = random_state
         self.model = lgb.LGBMClassifier(
-            n_estimators=150,
-            learning_rate=0.03,
-            max_depth=6,
-            num_leaves=45,
-            subsample=0.8,
-            colsample_bytree=0.8,
+            n_estimators=n_estimators,
+            learning_rate=learning_rate,
+            max_depth=max_depth,
+            num_leaves=num_leaves,
+            subsample=subsample,
+            colsample_bytree=colsample_bytree,
+            min_child_samples=min_child_samples,
             random_state=self.random_state,
-            verbose=-1
+            verbose=-1,
         )
         self.feature_names = []
         self.platt_calibrator = ProbabilityCalibrator(method="platt")
