@@ -256,6 +256,115 @@ def _render_sentence(
 
 # ── Main explainer class ─────────────────────────────────────────────────────
 
+LEGACY_CLINICAL_LABELS = {
+    "recuerdo1":        "Verbal Learning Score (0–8)",
+    "recuerdo2":        "Delayed Verbal Recall (0–8)",
+    "copiafiguras1":    "Constructional Praxis (0–2)",
+    "copiafiguras2":    "Constructional Praxis Recall (0–2)",
+    "visualscan":       "Visual Scanning Speed (0–60)",
+    "orientacion":      "Orientation Score (0–3)",
+    "serial7":          "Serial-7 Subtraction (0–5)",
+    "edad":             "Patient Age (years)",
+    "sexo":             "Biological Sex (1=Male, 0=Female)",
+    "educacion":        "Education (years completed)",
+    "urbano":           "Urban Residence (1=Urban)",
+    "n_res":            "Household Size",
+    "n_hijos_vivos":    "No. of Living Children",
+    "cruci_rompe":      "Crosswords / Puzzles",
+    "lee":              "Reads Books / Periodicals",
+    "juegos_mesa":      "Plays Board Games",
+    "comu_telef_comp":  "Uses Computer / Mobile Tech",
+    "voluntario":       "Volunteer Work",
+    "asiste_club":      "Attends Social Club",
+    "ejer_3_por_sem":   "Physical Exercise 3×/Week",
+    "tabaco":           "Currently Smokes",
+    "alcohol":          "Consumes Alcohol",
+    "hipertension":     "History of Hypertension",
+    "diabetes":         "History of Diabetes",
+    "enf_pulm":         "Respiratory Disease",
+    "artritis":         "Arthritis Diagnosis",
+    "infarto":          "History of Heart Attack",
+    "embolia":          "History of Stroke",
+    "cancer":           "Cancer Diagnosis",
+    "n_sint_depr":      "CES-D Depressive Symptoms (0–9)",
+    "n_abvd":           "ADL Limitations (0–5)",
+    "n_aivd":           "IADL Limitations (0–4)",
+    "n_mov":            "Mobility Limitations (0–5)",
+    "bmi_imp":          "Body Mass Index (BMI)",
+}
+
+# Normal reference ranges for missing/imputed detection & clinical context
+FEATURE_REFERENCE = {
+    "recuerdo1":     {"normal_min": 4,    "normal_max": 8,    "unit": "/8",   "type": "continuous"},
+    "recuerdo2":     {"normal_min": 3,    "normal_max": 8,    "unit": "/8",   "type": "continuous"},
+    "visualscan":    {"normal_min": 15,   "normal_max": 60,   "unit": "/60",  "type": "continuous"},
+    "orientacion":   {"normal_min": 2,    "normal_max": 3,    "unit": "/3",   "type": "continuous"},
+    "serial7":       {"normal_min": 3,    "normal_max": 5,    "unit": "/5",   "type": "continuous"},
+    "edad":          {"normal_min": 60,   "normal_max": 80,   "unit": " yrs", "type": "continuous"},
+    "educacion":     {"normal_min": 6,    "normal_max": 20,   "unit": " yrs", "type": "continuous"},
+    "bmi_imp":       {"normal_min": 18.5, "normal_max": 29.9, "unit": "",     "type": "continuous"},
+    "n_sint_depr":   {"normal_min": 0,    "normal_max": 2,    "unit": "",     "type": "continuous"},
+    "n_abvd":        {"normal_min": 0,    "normal_max": 1,    "unit": "",     "type": "continuous"},
+    "n_aivd":        {"normal_min": 0,    "normal_max": 1,    "unit": "",     "type": "continuous"},
+    "n_mov":         {"normal_min": 0,    "normal_max": 2,    "unit": "",     "type": "continuous"},
+    # Binary flags — no range, just domain reference
+    "sexo":          {"type": "binary"},
+    "cruci_rompe":   {"type": "binary", "positive_label": "Yes", "negative_label": "No"},
+    "ejer_3_por_sem":{"type": "binary", "positive_label": "Yes", "negative_label": "No"},
+    "embolia":       {"type": "binary", "positive_label": "Yes (risk factor)", "negative_label": "No"},
+    "diabetes":      {"type": "binary", "positive_label": "Yes (risk factor)", "negative_label": "No"},
+    "hipertension":  {"type": "binary", "positive_label": "Yes", "negative_label": "No"},
+}
+
+# Imputation sentinels — values the loader fills in when data is missing
+IMPUTATION_DEFAULTS = {
+    "recuerdo1":    None,   # median-by-age imputed
+    "recuerdo2":    None,   # median-by-age imputed
+    "visualscan":   None,   # median-by-age imputed
+    "orientacion":  None,   # median-by-age imputed
+    "serial7":      None,   # median-by-age imputed
+    "edad":         64.0,
+    "educacion":    4.0,
+    "n_res":        3.0,
+    # clinical binary cols default to 0 on imputation
+    "hipertension": 0.0,
+    "diabetes":     0.0,
+    "enf_pulm":     0.0,
+    "artritis":     0.0,
+    "infarto":      0.0,
+    "embolia":      0.0,
+    "cancer":       0.0,
+    "n_sint_depr":  0.0,
+    "n_abvd":       0.0,
+    "n_aivd":       0.0,
+    "n_mov":        0.0,
+    "bmi_imp":      0.0,
+}
+
+# Natural-language explanations for the top features
+FEATURE_NARRATIVES = {
+    "recuerdo2":    ("Low delayed recall score", "is the strongest memory marker for dementia risk. "
+                     "Scores below 3/8 strongly predict early cognitive decline."),
+    "recuerdo1":    ("Low verbal learning score", "reflects reduced encoding capacity, an early dementia indicator."),
+    "visualscan":   ("Slow visual scanning", "indicates processing speed decline, often preceding memory loss."),
+    "orientacion":  ("Poor orientation", "reflects disorientation to time/place — a hallmark of dementia."),
+    "serial7":      ("Low serial-7 score", "reflects working memory and executive function deficits."),
+    "edad":         ("Advanced age", "is the primary non-modifiable risk factor for Alzheimer's disease."),
+    "educacion":    ("Lower education", "reduces cognitive reserve, increasing vulnerability to dementia."),
+    "n_sint_depr":  ("High depressive symptoms", "are associated with up to 2× increased dementia risk."),
+    "n_abvd":       ("ADL limitations", "indicate functional decline that often co-occurs with cognitive impairment."),
+    "n_aivd":       ("IADL limitations", "reflect reduced independence in complex daily tasks."),
+    "embolia":      ("History of stroke", "is a significant vascular risk factor for vascular dementia."),
+    "diabetes":     ("Diabetes", "is associated with accelerated cognitive decline and Alzheimer's risk."),
+    "hipertension": ("Hypertension", "if uncontrolled, increases risk of cerebrovascular damage."),
+    "ejer_3_por_sem": ("Regular exercise", "is protective — it reduces dementia risk by ~30%."),
+    "cruci_rompe":  ("Cognitive stimulation (puzzles)", "builds cognitive reserve against dementia."),
+    "comu_telef_comp": ("Technology use", "is associated with higher cognitive engagement and reserve."),
+    "bmi_imp":      ("BMI", "— both obesity and underweight are associated with elevated dementia risk."),
+}
+
+
+
 class NarrativeSHAPEngine:
     """
     Computes per-patient TreeSHAP values and converts them to
@@ -443,17 +552,167 @@ class ClinicianSHAPExplainer(NarrativeSHAPEngine):
         else:
             super().__init__(model, feature_names, train_df)
 
-    def explain_patient(self, patient_df, known_mask=None, top_n=6):
+    @property
+    def expected_value(self):
+        return self.base_value
+
+    def _flag_imputed(self, feature_code: str, value: float,
+                      original_df: Optional[pd.DataFrame] = None) -> bool:
+        """
+        Returns True if this value looks like a dataset-imputed default.
+        Checks against known imputation sentinels.
+        """
+        sentinel = IMPUTATION_DEFAULTS.get(feature_code)
+        if sentinel is not None and abs(value - sentinel) < 1e-6:
+            return True
+        # Median-imputed cognitive features (None sentinel) — flag if integer/whole
+        if sentinel is None and feature_code in IMPUTATION_DEFAULTS:
+            return float(value) == round(float(value))
+        return False
+
+    def _clinical_range_note(self, feature_code: str, value: float) -> str:
+        """Return a short note about whether value is in normal range."""
+        ref = FEATURE_REFERENCE.get(feature_code, {})
+        if ref.get("type") == "binary":
+            return ""
+        lo = ref.get("normal_min")
+        hi = ref.get("normal_max")
+        unit = ref.get("unit", "")
+        if lo is None or hi is None:
+            return ""
+        if value < lo:
+            return f"⚠ Below normal (ref: {lo}–{hi}{unit})"
+        if value > hi:
+            return f"⚠ Above normal (ref: {lo}–{hi}{unit})"
+        return f"✓ Within normal range ({lo}–{hi}{unit})"
+
+    def _format_value(self, feature_code: str, value: float) -> str:
+        """Format a feature value for display."""
+        ref = FEATURE_REFERENCE.get(feature_code, {})
+        unit = ref.get("unit", "")
+        if ref.get("type") == "binary":
+            pos = ref.get("positive_label", "Yes")
+            neg = ref.get("negative_label", "No")
+            return pos if value >= 0.5 else neg
+        if unit in ("/8", "/3", "/5", "/2", "/60", "/4"):
+            return f"{value:.1f}{unit}"
+        if unit == " yrs":
+            return f"{int(value)} yrs"
+        return f"{value:.2f}"
+
+    def explain_patient(self, patient_df, known_mask=None, top_n=6, *, previous_patient_df=None):
+        """Return narrative and clinical views of the same TreeSHAP contributions.
+
+        A DataFrame in the second position is the legacy previous-patient argument.
+        An explicit known mask takes precedence over legacy imputation heuristics.
+        """
+        if isinstance(known_mask, pd.DataFrame):
+            if previous_patient_df is not None:
+                raise TypeError("Previous patient supplied twice")
+            previous_patient_df, known_mask = known_mask, None
         result = super().explain_patient(patient_df, known_mask, top_n)
-        # Legacy callers expect 'top_explanations' key
-        result["top_explanations"] = [
-            {
-                "feature_code":   i["feature"],
-                "clinical_label": i["label"],
-                "patient_val":    i["value"],
-                "shap_impact":    i["shap"],
-                "direction":      i["direction"],
-            }
-            for i in result["shap_items"]
-        ]
+        explanations = []
+        for item in result["shap_items"]:
+            f, val = item["feature"], item["value"]
+            flagged = item["is_unknown"] if known_mask is not None else self._flag_imputed(f, val)
+            explanations.append({
+                "feature_code": f,
+                "clinical_label": item["label"],
+                "legacy_clinical_label": LEGACY_CLINICAL_LABELS.get(f, item["label"]),
+                "patient_val": val,
+                "display_val": self._format_value(f, val),
+                "shap_impact": item["shap"],
+                "abs_impact": item["abs_shap"],
+                "direction": item["direction"],
+                "clinical_direction": "Risk-Increasing" if item["shap"] > 0 else
+                                      "Protective" if item["shap"] < 0 else "Neutral",
+                "is_imputed": flagged,
+                "range_note": self._clinical_range_note(f, val),
+                "narrative": _render_sentence(f, val, item["shap"], self.spread_90, flagged) or "",
+            })
+
+        # Top-5 splits
+        top5_risk       = [e for e in explanations if e["shap_impact"] > 0][:5]
+        top5_protective = [e for e in explanations if e["shap_impact"] < 0][:5]
+        imputed         = [e for e in explanations if e["is_imputed"]]
+
+        wf_items = sorted(explanations[:12], key=lambda x: x["shap_impact"])
+
+        # Delta analysis vs previous patient
+        delta = []
+        if previous_patient_df is not None:
+            X_prev = previous_patient_df[self.feature_names]
+            sv_prev = self._raw_shap(X_prev)[0]
+            prev_dict = {f: float(sv_prev[i]) for i, f in enumerate(self.feature_names)}
+            for e in explanations[:10]:
+                f = e["feature_code"]
+                old_shap = prev_dict.get(f, 0.0)
+                new_shap = e["shap_impact"]
+                diff = new_shap - old_shap
+                if abs(diff) > 0.005:
+                    delta.append({
+                        "feature_code":   f,
+                        "clinical_label": e["clinical_label"],
+                        "old_shap":       old_shap,
+                        "new_shap":       new_shap,
+                        "delta":          diff,
+                        "direction":      "increased risk" if diff > 0 else "decreased risk",
+                    })
+            delta.sort(key=lambda x: abs(x["delta"]), reverse=True)
+
+        # Plain-English narrative
+        top3 = explanations[:3]
+        risk_drivers = [e for e in top3 if e["shap_impact"] > 0]
+        protectors   = [e for e in top3 if e["shap_impact"] < 0]
+
+        lines = []
+        if risk_drivers:
+            names = ", ".join(f"**{e['clinical_label']}**" for e in risk_drivers)
+            lines.append(f"The primary risk-elevating factors are {names}.")
+        if protectors:
+            names = ", ".join(f"**{e['clinical_label']}**" for e in protectors)
+            lines.append(f"Protective factors include {names}.")
+        if imputed:
+            names = ", ".join(e["clinical_label"] for e in imputed[:3])
+            lines.append(f"⚠ Note: {len(imputed)} feature(s) are flagged for possible imputation ({names}). "
+                         "Treat these SHAP contributions with caution.")
+        narrative_summary = " ".join(lines) if lines else "No strong individual drivers identified."
+
+        result.update({
+            "base_value":        self.expected_value,
+            "final_log_odds":    result["risk_log_odds"],
+            "patient_features":  patient_df[self.feature_names].iloc[0].to_dict(),
+            "top_explanations":  explanations,
+            "top5_risk":         top5_risk,
+            "top5_protective":   top5_protective,
+            "waterfall_data":    wf_items,
+            "delta_analysis":    delta,
+            "imputed_features":  imputed,
+            "narrative_summary": narrative_summary,
+        })
         return result
+
+
+if __name__ == "__main__":
+    from src.data.dataset_loader import MHASDatasetLoader
+    from src.models.multimodal_model import MultimodalCalibratedModel
+
+    loader = MHASDatasetLoader()
+    splits = loader.get_multimodal_splits()
+    mm_model = MultimodalCalibratedModel()
+    mm_model.fit(splits["train"], splits["calib"], splits["all_features"])
+
+    exp_engine = ClinicianSHAPExplainer(mm_model.model, splits["all_features"])
+    result = exp_engine.explain_patient(splits["test"].iloc[[0]])
+
+    print(f"Base log-odds:  {result['base_value']:.4f}")
+    print(f"Final log-odds: {result['final_log_odds']:.4f}")
+    print(f"\nTop-5 Risk Drivers:")
+    for e in result["top5_risk"]:
+        flag = " [IMPUTED]" if e["is_imputed"] else ""
+        print(f"  {e['clinical_label']:40s}  val={e['display_val']:8s}  SHAP={e['shap_impact']:+.4f}{flag}")
+    print(f"\nTop-5 Protective Factors:")
+    for e in result["top5_protective"]:
+        print(f"  {e['clinical_label']:40s}  val={e['display_val']:8s}  SHAP={e['shap_impact']:+.4f}")
+    print(f"\nImputed features ({len(result['imputed_features'])}):", [e["feature_code"] for e in result["imputed_features"]])
+    print(f"\nNarrative: {result['narrative_summary']}")

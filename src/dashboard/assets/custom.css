@@ -1,169 +1,348 @@
 /* ==========================================================================
-   STUNNING PASTEL DESIGN SYSTEM FOR CLINICIAN RISK DASHBOARD
+   MODERN HEALTHCARE DASHBOARD — LIGHT MODE
+   Clean Clinical White + Indigo/Teal Accent System
    ========================================================================== */
 
-@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;600&display=swap');
 
-body {
-    background-color: #f1f5f9 !important;
-    color: #0f172a !important;
-    font-family: 'Plus Jakarta Sans', 'Segoe UI', -apple-system, Roboto, sans-serif !important;
-    margin: 0;
-    padding: 0;
+/* --------------------------------------------------------------------------
+   CSS Design Tokens
+   -------------------------------------------------------------------------- */
+:root {
+  --bg-base:        #f0f4f8;
+  --bg-surface:     #ffffff;
+  --bg-card:        #ffffff;
+  --bg-elevated:    #f8fafc;
+  --bg-input:       #f1f5f9;
+
+  --border-subtle:  #e2e8f0;
+  --border-default: #cbd5e1;
+  --border-strong:  #94a3b8;
+
+  --indigo-500: #6366f1;
+  --indigo-600: #4f46e5;
+  --indigo-50:  #eef2ff;
+  --indigo-100: #e0e7ff;
+
+  --teal-500:  #0d9488;
+  --teal-400:  #2dd4bf;
+  --teal-50:   #f0fdfa;
+  --teal-100:  #ccfbf1;
+
+  --cyan-500:  #0891b2;
+  --cyan-100:  #cffafe;
+
+  --green-600: #16a34a;
+  --green-100: #dcfce7;
+  --green-500: #22c55e;
+
+  --amber-600: #d97706;
+  --amber-100: #fef3c7;
+  --amber-500: #f59e0b;
+
+  --rose-600:  #e11d48;
+  --rose-100:  #ffe4e6;
+  --rose-500:  #f43f5e;
+
+  --violet-500: #8b5cf6;
+  --violet-100: #ede9fe;
+
+  --blue-500:  #3b82f6;
+  --blue-100:  #dbeafe;
+
+  --text-primary:   #0f172a;
+  --text-secondary: #334155;
+  --text-muted:     #64748b;
+  --text-accent:    #4f46e5;
+
+  --radius-sm:  8px;
+  --radius-md:  12px;
+  --radius-lg:  16px;
+  --radius-xl:  24px;
+
+  --shadow-xs:   0 1px 2px rgba(0,0,0,0.05);
+  --shadow-sm:   0 2px 8px rgba(0,0,0,0.06), 0 1px 3px rgba(0,0,0,0.04);
+  --shadow-card: 0 4px 16px rgba(0,0,0,0.07), 0 1px 4px rgba(0,0,0,0.04);
+  --shadow-hover:0 8px 28px rgba(0,0,0,0.10), 0 2px 8px rgba(0,0,0,0.06);
+  --shadow-glow: 0 0 0 3px rgba(99,102,241,0.15);
+
+  --transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
-/* ==========================================================================
-   Pastel Cards & Containers
-   ========================================================================== */
+/* --------------------------------------------------------------------------
+   Global Reset & Base
+   -------------------------------------------------------------------------- */
+*, *::before, *::after { box-sizing: border-box; }
+
+body, html {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-base) !important;
+  color: var(--text-primary) !important;
+  font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif !important;
+  font-size: 14px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: var(--bg-base); }
+::-webkit-scrollbar-thumb { background: var(--border-default); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: var(--indigo-500); }
+
+/* --------------------------------------------------------------------------
+   Cards
+   -------------------------------------------------------------------------- */
 .pastel-card {
-    background-color: #ffffff !important;
-    border: 1px solid #e2e8f0 !important;
-    border-radius: 16px !important;
-    box-shadow: 0 4px 20px -2px rgba(148, 163, 184, 0.12), 0 2px 6px -1px rgba(148, 163, 184, 0.08) !important;
-    padding: 24px !important;
-    transition: all 0.2s ease-in-out !important;
+  background: var(--bg-card) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: var(--radius-lg) !important;
+  box-shadow: var(--shadow-card) !important;
+  padding: 24px !important;
+  transition: var(--transition) !important;
 }
 
 .pastel-card:hover {
-    box-shadow: 0 10px 25px -3px rgba(148, 163, 184, 0.2) !important;
+  box-shadow: var(--shadow-hover) !important;
+  border-color: var(--border-default) !important;
 }
 
-/* ==========================================================================
-   Dash Dropdown (React-Select) Pastel Styling
-   ========================================================================== */
-.dash-dropdown,
-.dash-dropdown *,
-div[class*="Select"],
-div[class*="select"],
-div[class*="Dropdown"] {
-    color: #0f172a !important;
-    font-family: 'Plus Jakarta Sans', sans-serif !important;
+.kpi-card {
+  background: var(--bg-card) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: var(--radius-md) !important;
+  box-shadow: var(--shadow-sm) !important;
+  padding: 18px 20px !important;
+  transition: var(--transition) !important;
 }
 
-/* Main Select Bar */
-div[class*="control"],
-div[class*="Control"],
-.Select-control {
-    background-color: #ffffff !important;
-    border: 1px solid #cbd5e1 !important;
-    border-radius: 10px !important;
-    color: #0f172a !important;
-    min-height: 42px !important;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05) !important;
+.kpi-card:hover {
+  box-shadow: var(--shadow-hover) !important;
+  border-color: var(--indigo-500) !important;
+  transform: translateY(-2px);
 }
 
-div[class*="control"]:hover {
-    border-color: #818cf8 !important;
+/* Risk-level left-border variants */
+.risk-high   { border-left: 4px solid var(--rose-500) !important;   background: #fff5f7 !important; }
+.risk-medium { border-left: 4px solid var(--amber-500) !important;  background: #fffbeb !important; }
+.risk-low    { border-left: 4px solid var(--green-500) !important;  background: #f0fdf4 !important; }
+
+/* --------------------------------------------------------------------------
+   Navigation Tabs
+   -------------------------------------------------------------------------- */
+.tab, .dash-tab {
+  background: var(--bg-elevated) !important;
+  color: var(--text-muted) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-bottom: none !important;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0 !important;
+  font-weight: 600 !important;
+  font-size: 13px !important;
+  padding: 13px 18px !important;
+  transition: var(--transition) !important;
+  font-family: 'Inter', sans-serif !important;
 }
 
-/* Selected Value inside bar */
-div[class*="singleValue"],
-div[class*="SingleValue"],
-div[class*="value-container"],
-.Select-value,
-.Select-value-label {
-    color: #0f172a !important;
-    font-weight: 600 !important;
-    font-size: 13px !important;
+.tab:hover {
+  color: var(--indigo-600) !important;
+  background: var(--indigo-50) !important;
 }
 
-/* Dropdown Menu List */
-div[class*="menu"],
-div[class*="Menu"],
-.Select-menu-outer,
-.Select-menu {
-    background-color: #ffffff !important;
-    border: 1px solid #cbd5e1 !important;
-    border-radius: 12px !important;
-    box-shadow: 0 12px 28px -4px rgba(148, 163, 184, 0.3) !important;
-    z-index: 9999 !important;
+.tab--selected, .dash-tab--selected {
+  background: var(--bg-card) !important;
+  color: var(--indigo-600) !important;
+  font-weight: 700 !important;
+  border-color: var(--border-default) !important;
+  border-bottom: 3px solid var(--indigo-500) !important;
+  box-shadow: 0 -2px 8px rgba(99,102,241,0.08) !important;
 }
 
-/* Dropdown Items */
-div[class*="option"],
-div[class*="Option"],
-.Select-option {
-    background-color: #ffffff !important;
-    color: #0f172a !important;
-    padding: 10px 16px !important;
-    font-size: 13px !important;
+/* --------------------------------------------------------------------------
+   Dropdown / Select
+   -------------------------------------------------------------------------- */
+.dash-dropdown, .dash-dropdown *, div[class*="container"] {
+  font-family: 'Inter', sans-serif !important;
+}
+
+div[class*="control"], .Select-control {
+  background-color: var(--bg-input) !important;
+  border: 1px solid var(--border-default) !important;
+  border-radius: var(--radius-sm) !important;
+  color: var(--text-primary) !important;
+  min-height: 42px !important;
+  box-shadow: var(--shadow-xs) !important;
+  transition: var(--transition) !important;
+}
+
+div[class*="control"]:hover      { border-color: var(--indigo-500) !important; }
+div[class*="control--is-focused"] {
+  border-color: var(--indigo-500) !important;
+  box-shadow: var(--shadow-glow) !important;
+  background-color: #ffffff !important;
+}
+
+div[class*="singleValue"], .Select-value-label {
+  color: var(--text-primary) !important;
+  font-weight: 600 !important;
+  font-size: 13px !important;
+}
+
+div[class*="placeholder"] { color: var(--text-muted) !important; }
+
+div[class*="menu"], .Select-menu-outer {
+  background-color: #ffffff !important;
+  border: 1px solid var(--border-default) !important;
+  border-radius: var(--radius-md) !important;
+  box-shadow: 0 12px 32px rgba(0,0,0,0.12) !important;
+  z-index: 9999 !important;
+}
+
+div[class*="option"], .Select-option {
+  background-color: transparent !important;
+  color: var(--text-secondary) !important;
+  padding: 10px 16px !important;
+  font-size: 13px !important;
+  transition: var(--transition) !important;
 }
 
 div[class*="option"]:hover,
-div[class*="option"][class*="focused"],
-.Select-option:hover,
-.Select-option.is-focused {
-    background-color: #e0e7ff !important;
-    color: #4338ca !important;
-    font-weight: 600 !important;
+div[class*="option--is-focused"] {
+  background-color: var(--indigo-50) !important;
+  color: var(--indigo-600) !important;
 }
 
-div[class*="option"][class*="selected"],
-.Select-option.is-selected {
-    background-color: #d1fae5 !important;
-    color: #065f46 !important;
-    font-weight: 700 !important;
+div[class*="option--is-selected"] {
+  background-color: var(--indigo-100) !important;
+  color: var(--indigo-600) !important;
+  font-weight: 700 !important;
 }
 
-/* ==========================================================================
-   RC-Slider Pastel Styling
-   ========================================================================== */
-.rc-slider {
-    padding: 12px 0 !important;
-}
+div[class*="indicatorSeparator"] { background-color: var(--border-subtle) !important; }
+div[class*="dropdownIndicator"] svg { fill: var(--text-muted) !important; }
+
+/* --------------------------------------------------------------------------
+   Sliders
+   -------------------------------------------------------------------------- */
+.rc-slider { padding: 14px 0 !important; }
 
 .rc-slider-rail {
-    background-color: #e2e8f0 !important;
-    height: 8px !important;
-    border-radius: 4px !important;
+  background: var(--border-subtle) !important;
+  height: 6px !important;
+  border-radius: 3px !important;
 }
 
 .rc-slider-track {
-    background-color: #818cf8 !important;
-    height: 8px !important;
-    border-radius: 4px !important;
+  background: linear-gradient(90deg, var(--indigo-500), var(--teal-400)) !important;
+  height: 6px !important;
+  border-radius: 3px !important;
 }
 
 .rc-slider-handle {
-    border: 3px solid #6366f1 !important;
-    background-color: #ffffff !important;
-    width: 20px !important;
-    height: 20px !important;
-    margin-top: -6px !important;
-    box-shadow: 0 2px 8px rgba(99, 102, 241, 0.3) !important;
+  border: 2px solid var(--indigo-500) !important;
+  background: #ffffff !important;
+  width: 18px !important;
+  height: 18px !important;
+  margin-top: -6px !important;
+  box-shadow: 0 2px 6px rgba(99,102,241,0.25) !important;
+  transition: var(--transition) !important;
 }
 
-.rc-slider-handle:hover {
-    border-color: #4f46e5 !important;
-    transform: scale(1.15);
+.rc-slider-handle:hover, .rc-slider-handle:active {
+  box-shadow: 0 0 0 4px rgba(99,102,241,0.15), 0 2px 6px rgba(99,102,241,0.3) !important;
+  transform: scale(1.15) !important;
 }
 
-.rc-slider-mark-text {
-    color: #64748b !important;
-    font-size: 11px !important;
-    font-weight: 600 !important;
+.rc-slider-mark-text          { color: var(--text-muted) !important; font-size: 11px !important; }
+.rc-slider-mark-text-active   { color: var(--indigo-600) !important; font-weight: 600 !important; }
+
+/* --------------------------------------------------------------------------
+   Checkboxes
+   -------------------------------------------------------------------------- */
+input[type="checkbox"] { accent-color: var(--indigo-500) !important; width: 15px !important; height: 15px !important; }
+
+/* --------------------------------------------------------------------------
+   Badges / Pills
+   -------------------------------------------------------------------------- */
+.badge-success { background: var(--green-100);  color: var(--green-600);  border: 1px solid #bbf7d0; border-radius: 20px; padding: 4px 12px; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; }
+.badge-danger  { background: var(--rose-100);   color: var(--rose-600);   border: 1px solid #fecdd3; border-radius: 20px; padding: 4px 12px; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; }
+.badge-warning { background: var(--amber-100);  color: var(--amber-600);  border: 1px solid #fde68a; border-radius: 20px; padding: 4px 12px; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; }
+.badge-info    { background: var(--indigo-100); color: var(--indigo-600); border: 1px solid #c7d2fe; border-radius: 20px; padding: 4px 12px; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; }
+
+/* --------------------------------------------------------------------------
+   Stat Numbers / Labels
+   -------------------------------------------------------------------------- */
+.stat-number {
+  font-size: 36px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -1px;
+  font-variant-numeric: tabular-nums;
 }
 
-.rc-slider-mark-text-active {
-    color: #4f46e5 !important;
-    font-weight: 700 !important;
+.stat-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  color: var(--text-muted);
 }
 
-/* ==========================================================================
-   Navigation Tabs Pastel Styling
-   ========================================================================== */
-.tab {
-    background-color: #ffffff !important;
-    color: #64748b !important;
-    border: 1px solid #e2e8f0 !important;
-    border-radius: 12px 12px 0 0 !important;
-    font-weight: 600 !important;
-    padding: 14px 20px !important;
+.section-title    { font-size: 15px; font-weight: 700; color: var(--text-primary); letter-spacing: -0.3px; margin: 0 0 4px 0; }
+.section-subtitle { font-size: 12px; color: var(--text-muted); font-weight: 500; }
+.mono             { font-family: 'JetBrains Mono', 'Fira Code', monospace !important; }
+
+/* --------------------------------------------------------------------------
+   HR / Divider
+   -------------------------------------------------------------------------- */
+hr {
+  border: none !important;
+  border-top: 1px solid var(--border-subtle) !important;
+  margin: 20px 0 !important;
 }
 
-.tab--selected {
-    background-color: #e0e7ff !important;
-    color: #4338ca !important;
-    font-weight: 700 !important;
-    border-bottom: 3px solid #6366f1 !important;
+/* --------------------------------------------------------------------------
+   Gauge Bar
+   -------------------------------------------------------------------------- */
+.gauge-track {
+  width: 100%;
+  height: 10px;
+  background: var(--bg-input);
+  border-radius: 5px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+}
+
+.gauge-fill {
+  height: 100%;
+  border-radius: 5px;
+  transition: width 0.6s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* --------------------------------------------------------------------------
+   Risk pulse animations
+   -------------------------------------------------------------------------- */
+@keyframes pulse-glow-high {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.3); }
+  50%       { box-shadow: 0 0 0 6px rgba(244, 63, 94, 0.0); }
+}
+.risk-pulse-high { animation: pulse-glow-high 2s ease-in-out infinite; }
+
+@keyframes pulse-glow-med {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.3); }
+  50%       { box-shadow: 0 0 0 6px rgba(245, 158, 11, 0.0); }
+}
+.risk-pulse-medium { animation: pulse-glow-med 2.5s ease-in-out infinite; }
+
+/* --------------------------------------------------------------------------
+   Responsive breakpoints
+   -------------------------------------------------------------------------- */
+@media (max-width: 1200px) {
+  .grid-2col { grid-template-columns: 1fr !important; }
+  .grid-4kpi { grid-template-columns: 1fr 1fr !important; }
+}
+
+@media (max-width: 768px) {
+  .grid-4kpi   { grid-template-columns: 1fr !important; }
+  .header-flex { flex-direction: column !important; align-items: flex-start !important; gap: 12px !important; }
+  .tab          { font-size: 11px !important; padding: 10px 12px !important; }
 }

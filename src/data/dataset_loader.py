@@ -24,9 +24,14 @@ class MHASDatasetLoader:
         self.feature_domains.pop("biological", None)  # excluded from base splits
         
     def load_raw_data(self) -> pd.DataFrame:
-        if not os.path.exists(self.data_path):
-            raise FileNotFoundError(f"Dataset file not found at: {self.data_path}")
-        df = pd.read_stata(self.data_path)
+        target_path = self.data_path
+        if not os.path.exists(target_path):
+            repo_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../..", self.data_path))
+            if os.path.exists(repo_path):
+                target_path = repo_path
+            else:
+                raise FileNotFoundError(f"Dataset file not found at: {self.data_path} or {repo_path}")
+        df = pd.read_stata(target_path)
         return df
 
     def preprocess_data(self, df: pd.DataFrame) -> pd.DataFrame:
