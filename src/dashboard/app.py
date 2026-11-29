@@ -82,13 +82,13 @@ BG_ELEVATED= "#f8fafc"
 BORDER_SUBTLE  = "#e2e8f0"
 BORDER_DEFAULT = "#cbd5e1"
 
-INDIGO  = "#6366f1"
+INDIGO  = "#173953"
 TEAL    = "#0d9488"
-BLUE    = "#3b82f6"
-GREEN   = "#16a34a"
-AMBER   = "#d97706"
-ROSE    = "#e11d48"
-VIOLET  = "#8b5cf6"
+BLUE    = "#176e76"
+GREEN   = "#087767"
+AMBER   = "#925c13"
+ROSE    = "#aa4633"
+VIOLET  = "#355b71"
 CYAN    = "#0891b2"
 
 TEXT_PRIMARY   = "#0f172a"
@@ -98,7 +98,7 @@ TEXT_MUTED     = "#64748b"
 PLOT_LAYOUT = dict(
     paper_bgcolor="rgba(0,0,0,0)",
     plot_bgcolor="rgba(0,0,0,0)",
-    font=dict(color=TEXT_SECONDARY, family="Inter, system-ui, sans-serif", size=12),
+    font=dict(color=TEXT_SECONDARY, family="Inter, system-ui, sans-serif", size=15),
     margin=dict(l=12, r=12, t=36, b=36),
     legend=dict(
         bgcolor="rgba(255,255,255,0.95)",
@@ -133,7 +133,7 @@ CARD_STYLE = {
 }
 
 def card(children, style_override=None):
-    return html.Div(children, style={**CARD_STYLE, **(style_override or {})})
+    return html.Div(children, className="surface-card", style={**CARD_STYLE, **(style_override or {})})
 
 def badge(text, bg, color="#fff"):
     return html.Span(text, style={
@@ -144,7 +144,7 @@ def badge(text, bg, color="#fff"):
 
 def section_title(text, icon=""):
     return html.H3(f"{icon} {text}".strip(), style={
-        "margin": "0 0 14px", "fontSize": "14px",
+        "margin": "0 0 14px", "fontSize": "18px",
         "fontWeight": "700", "color": TEXT_PRIMARY,
         "letterSpacing": "0.3px",
     })
@@ -180,67 +180,50 @@ app = dash.Dash(
 )
 
 # ── Layout ───────────────────────────────────────────────────────────────────
-app.layout = html.Div(
-    style={"backgroundColor": BG_BASE, "minHeight": "100vh",
-           "fontFamily": "Inter, system-ui, sans-serif"},
-    children=[
-        # Header
-        html.Div(
-            style={
-                "backgroundColor": BG_CARD,
-                "borderBottom": f"1px solid {BORDER_SUBTLE}",
-                "padding": "0 32px",
-                "display": "flex", "alignItems": "center", "justifyContent": "space-between",
-                "height": "64px",
-                "boxShadow": "0 1px 4px rgba(0,0,0,0.06)",
-            },
-            children=[
-                html.Div(style={"display": "flex", "alignItems": "center", "gap": "12px"}, children=[
-                    html.Span("🧠", style={"fontSize": "26px"}),
-                    html.Div([
-                        html.Span("Alzheimer's Risk", style={
-                            "fontSize": "17px", "fontWeight": "800",
-                            "color": TEXT_PRIMARY, "letterSpacing": "-0.3px",
-                        }),
-                        html.Span(" · Same-record proxy explorer", style={
-                            "fontSize": "13px", "color": TEXT_MUTED, "fontWeight": "400",
-                        }),
-                    ]),
-                ]),
-                html.Div(style={"display": "flex", "gap": "8px"}, children=[
-                    badge("Synthetic inputs and model | Research demo" if REVIEW_MODE else "Same-record proxy | Research only", INDIGO + "18", INDIGO),
-                    badge("v2.0", TEAL + "18", TEAL),
-                ]),
-            ],
-        ),
+TAB_DETAILS = {
+    "patient-calculator": ("Patient Calculator", "Explore fabricated cases or enter synthetic scores for an individual assessment."
+                           if REVIEW_MODE else "Explore the model response to changes in patient features."),
+    "calibration-tab": ("Calibration Inspector", "Compare predicted probabilities with observed proxy frequencies in the saved historical evaluation."),
+    "fairness-tab": ("Fairness Auditor", "Compare subgroup gaps in the saved historical evaluation."
+                     if REVIEW_MODE else "Compare model performance across demographic groups."),
+    "negative-tests-tab": ("Negative Tests", "Inspect the recorded outcomes of the historical safety checks."
+                           if REVIEW_MODE else "Inspect the outcomes of the safety checks."),
+    "population-tab": ("Population Analytics", "Population charts require cohort observations, which review mode excludes."
+                       if REVIEW_MODE else "Explore score distributions and associations across the population."),
+}
 
-        # Main tabs
-        html.Div(style={"padding": "0 32px"}, children=[
-            dcc.Tabs(
-                id="main-tabs", value="patient-calculator",
-                style={"borderBottom": f"1px solid {BORDER_SUBTLE}"},
-                children=[
-                    dcc.Tab(label="🏥 Patient Calculator",   value="patient-calculator",
-                            style=TAB_STYLE, selected_style=TAB_SEL),
-                    dcc.Tab(label="📊 Calibration Inspector", value="calibration-tab",
-                            style=TAB_STYLE, selected_style=TAB_SEL),
-                    dcc.Tab(label="⚖️ Fairness Auditor",     value="fairness-tab",
-                            style=TAB_STYLE, selected_style=TAB_SEL),
-                    dcc.Tab(label="🧪 Negative Tests",        value="negative-tests-tab",
-                            style=TAB_STYLE, selected_style=TAB_SEL),
-                    dcc.Tab(label="📈 Population Analytics",  value="population-tab",
-                            style=TAB_STYLE, selected_style=TAB_SEL),
-                ],
-            ),
-            html.Div(id="tab-content", style={"paddingTop": "24px", "paddingBottom": "40px"}),
+app.layout = html.Div(className="dashboard", children=[
+    html.Header(className="masthead", children=[
+        html.Div(className="masthead-inner", children=[
+            html.Div([html.H1("Alzheimer’s Risk DSS"), html.Span("Same-record proxy explorer")]),
+            html.Strong("Synthetic inputs and model | Research demo" if REVIEW_MODE else "Research model | Research only",
+                        className="mode-label"),
         ]),
-    ],
-)
+    ]),
+    html.Main(className="workspace", children=[
+        dcc.Tabs(id="main-tabs", value="patient-calculator", children=[
+            dcc.Tab(label=title, value=key, style=TAB_STYLE, selected_style=TAB_SEL)
+            for key, (title, _) in TAB_DETAILS.items()
+        ]),
+        html.Div(id="tab-content"),
+    ]),
+    html.Footer("Research and education only · No diagnostic use", className="research-footer"),
+])
 
 
 # ── Tab router ───────────────────────────────────────────────────────────────
 @app.callback(Output("tab-content", "children"), Input("main-tabs", "value"))
 def render_tab(tab):
+    if tab not in TAB_DETAILS:
+        return html.P("Select a tab above.")
+    title, description = TAB_DETAILS[tab]
+    return html.Section([
+        html.Div([html.H2(title), html.P(description)], className="section-intro"),
+        render_tab_body(tab),
+    ])
+
+
+def render_tab_body(tab):
     if REVIEW_MODE and tab == "fairness-tab":
         return render_historical_fairness()
     if REVIEW_MODE and tab == "population-tab":
@@ -262,9 +245,9 @@ def render_patient_calculator():
     return html.Div([
         dcc.RadioItems(
             id="calculator-mode",
-            options=[{"label": "Patient examples", "value": "examples"},
+            options=[{"label": "Patient Examples", "value": "examples"},
                      {"label": "Manual Patient Entry", "value": "manual"}],
-            value="examples", inline=True, labelStyle={"marginRight": "20px"},
+            value="examples", inline=True, className="mode-switch",
         ),
         html.Div(id="calculator-body", style={"marginTop": "16px"}),
     ])
@@ -298,7 +281,7 @@ def render_manual_form():
         html.P("Enter at least four of the five cognitive scores. Leave unknown values blank. "
                "Age 50 to 90 matches the synthetic examples. Use synthetic details only."),
         html.Div(fields, style={"display": "grid", "gap": "12px",
-                                "gridTemplateColumns": "repeat(auto-fit, minmax(200px, 1fr))"}),
+                                "gridTemplateColumns": "repeat(auto-fit, minmax(min(200px, 100%), 1fr))"}),
         html.Button("Analyse Patient", id="manual-submit", n_clicks=0, style={"marginTop": "16px"}),
         html.Div(id="manual-result", **{"aria-live": "polite"}),
     ])
@@ -342,10 +325,9 @@ def analyse_manual_patient(clicks, *values):
     output.extend([
         html.H4("Synthetic research demonstration"),
         html.P("This model illustrates a synthetic outcome and has no diagnostic use."),
-        _kpi_card("Calibrated synthetic estimate", f"{result['risk_calibrated'] * 100:.1f}%",
+        _kpi_card("Calibrated synthetic estimate · Multimodal", f"{result['risk_calibrated'] * 100:.1f}%",
                   result["risk_band"], INDIGO),
-        html.P("Positive contributions raise the tree model's raw log-odds; negative contributions lower them. "
-               "The percentage above includes isotonic calibration."),
+        waterfall_guide(),
         _waterfall_chart(chart_items, base, final),
     ])
     for increasing in (True, False):
@@ -380,16 +362,22 @@ if REVIEW_MODE:
 def render_example_calculator():
     return html.Div([
         # Controls row
-        html.Div(style={"display": "grid", "gridTemplateColumns": "1fr 1fr", "gap": "20px", "marginBottom": "20px"}, children=[
+        html.Div(className="example-grid", children=[
             card([
-                section_title("Select Patient", "👤"),
+                section_title("Patient example"),
                 dcc.Dropdown(
                     id="patient-selector", options=pat_opts, value=0, clearable=False,
-                    style={"fontSize": "13px"},
+                    style={"fontSize": "15px"},
                 ),
+                html.Dl([
+                    html.Dt("Case A · Valid input"), html.Dd("Adjust the scores to explore a synthetic estimate."),
+                    html.Dt("Case B · Invalid input"), html.Dd("An out-of-range visual scan triggers abstention."),
+                ], className="case-guide") if REVIEW_MODE else None,
             ]),
             card([
-                section_title("Feature Overrides", "🎚️"),
+                html.Div([section_title("Feature overrides"),
+                          html.Button("Reset overrides", id="reset-overrides", n_clicks=0)],
+                         className="card-heading"),
                 html.Div(id="slider-panel", children=_build_sliders(test_df.iloc[0])),
             ]),
         ]),
@@ -399,22 +387,23 @@ def render_example_calculator():
 
         # XAI panel
         card([
-            section_title("Explainable AI — SHAP Analysis", "🔬"),
+            section_title("Synthetic model explanation" if REVIEW_MODE else "Model explanation"),
             dcc.Tabs(
                 id="xai-tabs", value="xai-waterfall",
                 style={"borderBottom": f"1px solid {BORDER_SUBTLE}", "marginBottom": "16px"},
                 children=[
-                    dcc.Tab(label="📉 Waterfall",        value="xai-waterfall",
+                    dcc.Tab(label="Waterfall",        value="xai-waterfall",
                             style=TAB_STYLE, selected_style=TAB_SEL),
-                    dcc.Tab(label="🔴 Top-5 Risk Drivers", value="xai-top5-risk",
+                    dcc.Tab(label="Top increases", value="xai-top5-risk",
                             style=TAB_STYLE, selected_style=TAB_SEL),
-                    dcc.Tab(label="🟢 Protective Factors", value="xai-top5-prot",
+                    dcc.Tab(label="Top decreases", value="xai-top5-prot",
                             style=TAB_STYLE, selected_style=TAB_SEL),
-                    dcc.Tab(label="⚠️ Missing / Imputed",  value="xai-imputed",
+                    dcc.Tab(label="Missing / imputed",  value="xai-imputed",
                             style=TAB_STYLE, selected_style=TAB_SEL),
                 ],
             ),
             html.Div(id="xai-panel-content"),
+            html.Div(id="waterfall-guide"),
             html.Div(id="xai-narrative", style={
                 "marginTop": "16px", "padding": "14px 18px",
                 "backgroundColor": INDIGO + "0a",
@@ -427,15 +416,18 @@ def render_example_calculator():
     ])
 
 
+def _slider_value(row, feature, default):
+    try:
+        value = float(row.get(feature, default))
+    except (ValueError, TypeError):
+        return default
+    return value if np.isfinite(value) else default
+
+
 def _build_sliders(row):
     children = []
     for feat, label, lo, hi, step, default in SLIDER_FEATURES:
-        try:
-            val = float(row.get(feat, default)) if hasattr(row, "get") else default
-            if not np.isfinite(val):
-                val = default
-        except Exception:
-            val = default
+        val = _slider_value(row, feat, default)
         children.append(html.Div(style={"marginBottom": "12px"}, children=[
             html.Div(style={"display": "flex", "justifyContent": "space-between"}, children=[
                 html.Span(label, style={"fontSize": "12px", "color": TEXT_SECONDARY, "fontWeight": "600"}),
@@ -449,6 +441,18 @@ def _build_sliders(row):
                        className="feature-slider"),
         ]))
     return children
+
+
+@app.callback(
+    [Output({"type": "feat-slider", "feat": feat}, "value") for feat, *_ in SLIDER_FEATURES],
+    Input("reset-overrides", "n_clicks"), State("patient-selector", "value"),
+    prevent_initial_call=True,
+)
+def reset_overrides(clicks, index):
+    if not clicks:
+        raise dash.exceptions.PreventUpdate
+    row = test_df.iloc[index or 0]
+    return [_slider_value(row, feature, default) for feature, *_, default in SLIDER_FEATURES]
 
 
 # Update slider value labels
@@ -531,15 +535,17 @@ def update_patient_view(pat_idx, s_rec2, s_rec1, s_ori, s_ser7, s_edu, s_dep, xa
     }.get(band, TEXT_MUTED)
 
     score_cards = html.Div(
-        style={"display": "grid", "gridTemplateColumns": "repeat(4,1fr)", "gap": "16px"},
+        className="result-grid",
         children=[
-            _kpi_card("Multimodal Risk", f"{prob*100:.1f}%", band, risk_color),
-            _kpi_card("Risk Band",    band,  "Classification", risk_color),
-            _kpi_card("Cognitive-only Baseline",
+            _kpi_card("Synthetic multimodal estimate" if REVIEW_MODE else "Multimodal estimate", f"{prob*100:.1f}%", "Isotonic-calibrated probability", risk_color),
+            _kpi_card("Synthetic risk band" if REVIEW_MODE else "Risk band",    band,  "Classification", risk_color),
+            _kpi_card("Synthetic cognitive-only comparison" if REVIEW_MODE else "Cognitive-only comparison",
                       f"{base_p*100:.1f}%" if base_p is not None else "N/A",
-                      "Single-modality", BLUE),
-            _kpi_card("SHAP Base Log-odds", f"{base_val:+.3f}",
-                      f"Final: {final_lo:+.3f}", VIOLET),
+                      "Baseline probability", BLUE),
+            _kpi_card("Synthetic SHAP base" if REVIEW_MODE else "SHAP base", f"{base_val:+.3f}",
+                      f"Final raw log-odds {final_lo:+.3f}", VIOLET),
+            html.P("Synthetic demonstration outputs · No diagnostic use" if REVIEW_MODE else
+                   "Research outputs · No diagnostic use", className="result-note"),
         ],
     )
 
@@ -550,7 +556,7 @@ def update_patient_view(pat_idx, s_rec2, s_rec1, s_ori, s_ser7, s_edu, s_dep, xa
 
 
 def _kpi_card(title, value, sub, color):
-    return html.Div(style={**CARD_STYLE, "textAlign": "center"}, children=[
+    return html.Div(className="score-tile", style={"borderTopColor": color}, children=[
         html.Div(title, style={"fontSize": "11px", "color": TEXT_MUTED,
                                "fontWeight": "600", "textTransform": "uppercase",
                                "letterSpacing": "0.5px", "marginBottom": "8px"}),
@@ -572,6 +578,24 @@ def _render_xai_panel(tab, waterfall_data, top5_risk, top5_prot, imputed, base_v
     return html.P("Select an XAI sub-tab.")
 
 
+def waterfall_guide():
+    return html.Div([
+        html.P("Starting at the base log-odds, add each feature contribution to reach the final raw score. "
+               "Calibration converts the model probability to the displayed multimodal estimate."),
+        html.Div([html.Span("+  Increases", className="legend-up"),
+                  html.Span("−  Decreases", className="legend-down"),
+                  html.Span("Base and final totals", className="legend-total")], className="shap-key"),
+    ], className="waterfall-guide")
+
+
+@app.callback(Output("waterfall-guide", "children"),
+              Input("xai-panel-content", "children"))
+def example_waterfall_guide(panel):
+    if isinstance(panel, dict) and panel.get("type") == "Graph":
+        return waterfall_guide()
+    return None
+
+
 def _waterfall_chart(wf_items, base_val, final_lo):
     if not wf_items:
         return html.P("No SHAP data available.", style={"color": TEXT_MUTED})
@@ -579,13 +603,11 @@ def _waterfall_chart(wf_items, base_val, final_lo):
     labels = [FEATURE_CLINICAL_LABELS.get(e["feature_code"], e["feature_code"])
               for e in wf_items]
     values = [e["shap_impact"] for e in wf_items]
-    colors = [ROSE if v > 0 else GREEN for v in values]
 
     # Build waterfall
     measure = ["absolute"] + ["relative"] * len(values) + ["total"]
-    x       = ["Base log-odds"] + labels + ["Final log-odds"]
+    x       = ["Base log-odds"] + labels + ["Final raw log-odds"]
     y       = [base_val] + values + [final_lo]
-    colors  = colors + [INDIGO]
 
     fig = go.Figure(go.Waterfall(
         orientation="h",
@@ -599,14 +621,16 @@ def _waterfall_chart(wf_items, base_val, final_lo):
         text=[f"{v:+.3f}" for v in y],
         textposition="outside",
     ))
+    fig.update_yaxes(autorange="reversed", automargin=True, tickfont=dict(size=14))
+    fig.update_xaxes(title_text="Raw model log-odds", automargin=True, tickfont=dict(size=14))
     fig.add_vline(x=base_val, line_dash="dot",
                   line_color=TEXT_MUTED,
                   annotation_text=f"Base {base_val:+.3f}",
                   annotation_position="top")
     pl = {k: v for k, v in PLOT_LAYOUT.items() if k != "margin"}
-    fig.update_layout(**pl, margin=dict(l=220, r=60, t=36, b=36),
-                      height=max(300, 28 * len(wf_items) + 60),
-                      title="SHAP Waterfall — Feature Contributions to Log-Odds")
+    fig.update_layout(**pl, margin=dict(l=12, r=44, t=46, b=58),
+                      height=max(380, 38 * len(wf_items) + 120),
+                      title="SHAP waterfall")
     return dcc.Graph(figure=fig, config={"displayModeBar": False})
 
 
@@ -763,7 +787,7 @@ def render_calibration_inspector():
     ]
 
     return html.Div([
-        html.Div(style={"display": "grid", "gridTemplateColumns": "2fr 1fr", "gap": "20px"}, children=[
+        html.Div(className="report-grid", children=[
             card([dcc.Graph(figure=fig_cal, config={"displayModeBar": False})]),
             card([
                 section_title("Historical held-out metrics", "📊"),
@@ -954,8 +978,7 @@ def render_population_analytics():
         fig_age.add_annotation(text=str(e), showarrow=False)
 
     return html.Div([
-        html.Div(style={"display": "grid", "gridTemplateColumns": "1fr 1fr", "gap": "20px",
-                        "marginBottom": "20px"}, children=[
+        html.Div(className="example-grid", children=[
             card([dcc.Graph(figure=fig_dist, config={"displayModeBar": False})]),
             card([dcc.Graph(figure=fig_age,  config={"displayModeBar": False})]),
         ]),
