@@ -10,18 +10,34 @@ Seeded with 3 demo doctors on first run.
 """
 import sqlite3
 import hashlib
+import hmac
 import os
 import json
 from datetime import datetime
 from typing import Optional, List, Dict, Any
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "db", "clinicians.db")
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
-def _hash(password: str) -> str:
+_PASSWORD_HASHER = PasswordHasher()
+
+
+def _legacy_hash(password: str) -> str:
     return hashlib.sha256(password.encode()).hexdigest()
+
+
+def _hash(password: str) -> str:
+    """Hash a newly set password with Argon2id."""
+    return _PASSWORD_HASHER.hash(password)
+
+
+def _public_doctor(row) -> Dict[str, Any]:
+    return {key: row[key] for key in
+            ("id", "username", "full_name", "hospital", "specialty", "created_at")}
 
 def _connect() -> sqlite3.Connection:
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -70,25 +86,14 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 """
 
-DEMO_DOCTORS = [
-    ("dr_sharma",  "password123", "Dr. Priya Sharma",   "AIIMS New Delhi",         "Geriatric Neurology"),
-    ("dr_mehta",   "password123", "Dr. Arjun Mehta",    "Apollo Hospital Mumbai",   "Cognitive Medicine"),
-    ("dr_reddy",   "password123", "Dr. Sita Reddy",     "Yashoda Hospital Hyd",     "Psychiatry & Memory"),
-    ("admin",      "admin123",    "Admin User",          "Research Institute",        "System Admin"),
-]
-
 def init_db():
-    """Create tables and seed demo doctors (idempotent)."""
+    """Create database tables without provisioning accounts or changing hashes."""
     conn = _connect()
-    conn.executescript(SCHEMA)
-    for username, pwd, name, hosp, spec in DEMO_DOCTORS:
-        conn.execute(
-            "INSERT OR IGNORE INTO doctors (username, password_hash, full_name, hospital, specialty) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (username, _hash(pwd), name, hosp, spec)
-        )
-    conn.commit()
-    conn.close()
+    try:
+        conn.executescript(SCHEMA)
+        conn.commit()
+    finally:
+        conn.close()
 
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
@@ -98,27 +103,62 @@ def validate_login(username: str, password: str) -> Optional[Dict[str, Any]]:
     Returns doctor dict on success, None on failure.
     Also writes an audit log entry.
     """
+    normalized_username = (username or "").strip().lower()
     conn = _connect()
-    row = conn.execute(
-        "SELECT * FROM doctors WHERE username = ? AND password_hash = ?",
-        (username.strip().lower(), _hash(password))
-    ).fetchone()
-    if row:
-        doc = dict(row)
+    try:
+        row = conn.execute(
+            """SELECT id, username, password_hash, full_name, hospital, specialty, created_at
+               FROM doctors WHERE username = ?""",
+            (normalized_username,),
+        ).fetchone()
+        valid = False
+        legacy = False
+        if row:
+            stored_hash = row["password_hash"]
+            legacy = not stored_hash.startswith("$argon2id$")
+            if legacy:
+                valid = hmac.compare_digest(stored_hash, _legacy_hash(password))
+            else:
+                try:
+                    valid = _PASSWORD_HASHER.verify(stored_hash, password)
+                except (VerifyMismatchError, VerificationError, InvalidHashError):
+                    valid = False
+
+        if not valid:
+            conn.execute(
+                "INSERT INTO audit_log (doctor_id, username, action, detail) VALUES (?,?,?,?)",
+                (None, username or "", "LOGIN_FAIL", "Invalid credentials"),
+            )
+            conn.commit()
+            return None
+
+        if legacy:
+            replacement = _hash(password)
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                "UPDATE doctors SET password_hash=? WHERE id=? AND password_hash=?",
+                (replacement, row["id"], stored_hash),
+            )
+            if cursor.rowcount != 1:
+                current = conn.execute(
+                    "SELECT password_hash FROM doctors WHERE id=?", (row["id"],)
+                ).fetchone()
+                try:
+                    if current is None or not _PASSWORD_HASHER.verify(current[0], password):
+                        conn.rollback()
+                        return None
+                except (VerifyMismatchError, VerificationError, InvalidHashError):
+                    conn.rollback()
+                    return None
+
         conn.execute(
             "INSERT INTO audit_log (doctor_id, username, action, detail) VALUES (?,?,?,?)",
-            (doc["id"], username, "LOGIN", f"Success from session")
+            (row["id"], normalized_username, "LOGIN", "Successful authentication"),
         )
         conn.commit()
+        return _public_doctor(row)
+    finally:
         conn.close()
-        return doc
-    conn.execute(
-        "INSERT INTO audit_log (doctor_id, username, action, detail) VALUES (?,?,?,?)",
-        (None, username, "LOGIN_FAIL", "Invalid credentials")
-    )
-    conn.commit()
-    conn.close()
-    return None
 
 
 def create_account(
@@ -163,9 +203,12 @@ def create_account(
 
 def get_doctor(doctor_id: int) -> Optional[Dict[str, Any]]:
     conn = _connect()
-    row = conn.execute("SELECT * FROM doctors WHERE id = ?", (doctor_id,)).fetchone()
+    row = conn.execute(
+        "SELECT id, username, full_name, hospital, specialty, created_at "
+        "FROM doctors WHERE id = ?", (doctor_id,)
+    ).fetchone()
     conn.close()
-    return dict(row) if row else None
+    return _public_doctor(row) if row else None
 
 
 # ── Patient assessments ───────────────────────────────────────────────────────
@@ -272,7 +315,3 @@ def get_all_stats() -> Dict[str, Any]:
         "high_risk_count":   high_risk,
         "per_doctor":        [dict(r) for r in per_doctor],
     }
-
-
-# Initialise on import
-init_db()

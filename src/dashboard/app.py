@@ -10,12 +10,14 @@ Five tabs:
   4. Negative Tests
   5. Population Analytics
 """
-import sys, os, io, base64, json, warnings
+import sys, os, io, base64, json, warnings, secrets, hmac
+from datetime import timedelta
 warnings.filterwarnings("ignore", category=FutureWarning)
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
 import dash
 from dash import dcc, html, Input, Output, State, callback, no_update, ctx
+from flask import request, session, redirect, url_for, make_response
 import plotly.graph_objects as go
 import pandas as pd
 import numpy as np
@@ -27,6 +29,23 @@ from src.evaluation.fairness_audit import SubgroupFairnessAuditor
 from src.evaluation.negative_tests import MandatoryNegativeTestCampaign
 from src.models.explainability import ClinicianSHAPExplainer, FEATURE_CLINICAL_LABELS
 from config.config import CFG
+from src.auth import db as auth_db
+
+
+def resolve_session_settings(environ=None):
+    """Read required Flask session configuration without providing defaults for secrets."""
+    environ = os.environ if environ is None else environ
+    secret = environ.get("FLASK_SECRET_KEY", "")
+    if len(secret.encode("utf-8")) < 32:
+        raise RuntimeError(
+            "FLASK_SECRET_KEY must be set to a stable secret of at least 32 bytes before startup."
+        )
+    local_http = environ.get("FLASK_LOCAL_HTTP", "").strip().lower() in {"1", "true", "yes"}
+    return secret, not local_http
+
+
+# Validate before loading the model pipeline or creating the Dash server.
+FLASK_SECRET_KEY, SESSION_COOKIE_SECURE = resolve_session_settings()
 
 # ── Bootstrap once ───────────────────────────────────────────────────────────
 print("Initialising RiskService …")
@@ -180,6 +199,115 @@ app = dash.Dash(
     suppress_callback_exceptions=True,
     title="Alzheimer's Risk DSS",
 )
+server = app.server
+server.config.update(
+    SECRET_KEY=FLASK_SECRET_KEY,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=SESSION_COOKIE_SECURE,
+    PERMANENT_SESSION_LIFETIME=timedelta(minutes=30),
+    SESSION_REFRESH_EACH_REQUEST=True,
+)
+
+
+def _login_page(csrf_token, error=""):
+    error_block = (
+        '<p class="login-error" role="alert">Invalid username or password.</p>'
+        if error else ""
+    )
+    page = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Clinician Login | Alzheimer's Risk DSS</title>
+<link rel="stylesheet" href="/assets/custom.css"></head>
+<body class="login-page"><main class="login-shell">
+  <section class="login-card" aria-labelledby="login-title">
+    <div class="login-mark" aria-hidden="true">+</div>
+    <p class="login-eyebrow">CLINICIAN ACCESS</p>
+    <h1 id="login-title">Explainable Early-Risk Prediction for Alzheimer's and Related Dementias</h1>
+    <p class="login-subtitle">Sign in to the research demonstration dashboard.</p>
+    {error_block}
+    <form method="post" action="/login" id="clinician-login-form">
+      <input type="hidden" name="csrf_token" value="{csrf_token}">
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" autocomplete="username" required autofocus>
+      <label for="password">Password</label>
+      <div class="login-password-wrap">
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <button class="password-toggle" type="button" id="password-toggle" aria-pressed="false">Show</button>
+      </div>
+      <button class="login-submit" id="login-submit" type="submit">Sign in</button>
+    </form>
+    <p class="login-disclaimer">Research demonstration only — not for clinical diagnosis.</p>
+  </section>
+</main>
+<script>
+  const passwordField = document.getElementById('password');
+  const toggle = document.getElementById('password-toggle');
+  toggle.addEventListener('click', () => {{
+    const reveal = passwordField.type === 'password';
+    passwordField.type = reveal ? 'text' : 'password';
+    toggle.textContent = reveal ? 'Hide' : 'Show';
+    toggle.setAttribute('aria-pressed', String(reveal));
+  }});
+  document.getElementById('clinician-login-form').addEventListener('submit', () => {{
+    const submit = document.getElementById('login-submit');
+    submit.disabled = true;
+    submit.textContent = 'Signing in…';
+  }});
+</script></body></html>"""
+    response = make_response(page)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@server.before_request
+def require_clinician_session():
+    path = request.path
+    if path in {"/login", "/logout"} or path.startswith("/assets/") or path == "/favicon.ico":
+        return None
+
+    doctor_id = session.get("clinician_id")
+    doctor = auth_db.get_doctor(doctor_id) if isinstance(doctor_id, int) else None
+    if doctor is None:
+        session.clear()
+        if path == "/":
+            return redirect(url_for("clinician_login"))
+        return make_response("Authentication required", 401)
+    return None
+
+
+@server.route("/login", methods=["GET", "POST"])
+def clinician_login():
+    if request.method == "GET":
+        token = session.setdefault("login_csrf", secrets.token_urlsafe(32))
+        return _login_page(token)
+
+    submitted_token = request.form.get("csrf_token", "")
+    expected_token = session.get("login_csrf", "")
+    if not expected_token or not hmac.compare_digest(submitted_token, expected_token):
+        session.clear()
+        return make_response("Invalid login request. Reload the login page and try again.", 400)
+
+    clinician = auth_db.validate_login(
+        request.form.get("username", ""), request.form.get("password", "")
+    )
+    session.clear()
+    if clinician is None:
+        token = secrets.token_urlsafe(32)
+        session["login_csrf"] = token
+        return _login_page(token, error=True), 401
+
+    session.permanent = True
+    session["clinician_id"] = int(clinician["id"])
+    return redirect("/")
+
+
+@server.route("/logout", methods=["GET", "POST"])
+def clinician_logout():
+    session.clear()
+    return redirect(url_for("clinician_login"))
+
 
 # ── Layout ───────────────────────────────────────────────────────────────────
 TAB_DETAILS = {
@@ -200,6 +328,7 @@ app.layout = html.Div(className="dashboard", children=[
             html.Div([html.H1("Alzheimer’s Risk DSS"), html.Span("Same-record proxy explorer")]),
             html.Strong("Synthetic inputs and model | Research demo" if REVIEW_MODE else "Research model | Research only",
                         className="mode-label"),
+            html.A("Log out", href="/logout", className="logout-link"),
         ]),
     ]),
     html.Main(className="workspace", children=[
@@ -1002,4 +1131,6 @@ def render_population_analytics():
 
 # ── Entry point ──────────────────────────────────────────────────────────────
 if __name__ == "__main__":
+    from src.auth.db import init_db
+    init_db()
     app.run(debug=False, host="127.0.0.1", port=8050)

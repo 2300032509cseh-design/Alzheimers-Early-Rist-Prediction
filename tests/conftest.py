@@ -50,12 +50,16 @@ def small_batch():
 
 @pytest.fixture
 def load_module():
-    """Execute a fresh module so the dashboard's import-time mode is deterministic."""
-    def load(name, path):
+    """Execute a fresh module and configure isolated auth DB paths before use."""
+    def load(name, path, *, db_path=None):
         source = Path(__file__).resolve().parents[1] / path
         spec = importlib.util.spec_from_file_location(name, source)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        # Auth modules must be imported without database side effects. Set the
+        # per-test path before the caller explicitly invokes init_db().
+        if db_path is not None and hasattr(module, "DB_PATH"):
+            module.DB_PATH = str(db_path)
         return module
     return load
 
@@ -107,5 +111,7 @@ def review_dashboard(monkeypatch, tmp_path, load_module, review_report):
     monkeypatch.setattr(evaluate_all, "CALIBRATION_SELECTION_PATH", tmp_path / "calibration_selection.json")
     evaluate_all.REPORT_PATH.write_text(json.dumps(review_report), encoding="utf-8")
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FLASK_SECRET_KEY", "test-only-secret-key-32-bytes-minimum")
+    monkeypatch.setenv("FLASK_LOCAL_HTTP", "1")
     monkeypatch.setattr(sys, "argv", ["app", "--review"])
     return load_module("review_dashboard", "src/dashboard/app.py")

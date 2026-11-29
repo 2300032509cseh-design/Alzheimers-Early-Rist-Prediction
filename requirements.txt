@@ -17,6 +17,7 @@ openpyxl==3.1.2         # Excel support for batch upload
 dash==2.17.1
 plotly==5.22.0
 dash-table==5.0.0
+argon2-cffi==25.1.0
 
 # Reporting / Export
 fpdf2==2.7.9            # PDF export for patient reports

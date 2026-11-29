@@ -1,14 +1,39 @@
 """Isolated review checks. No cohort loader or clinician database is used."""
 import json
+import re
 import sqlite3
 
 import numpy as np
 import pytest
 from plotly.utils import PlotlyJSONEncoder
 
-def test_synthetic_dashboard(review_dashboard):
-    ui = review_dashboard
+_SQLITE_CONNECT = sqlite3.connect
+
+
+def _authenticated_client(ui, tmp_path, monkeypatch):
+    database = tmp_path / "review-login.sqlite"
+
+    def connect_temporary_database():
+        connection = _SQLITE_CONNECT(database)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    monkeypatch.setattr(ui.auth_db, "DB_PATH", str(database))
+    monkeypatch.setattr(ui.auth_db, "_connect", connect_temporary_database)
+    ui.auth_db.init_db()
+    assert ui.auth_db.create_account("review_test", "review-test-password", "Review Test")["success"]
     client = ui.app.server.test_client()
+    login_page = client.get("/login")
+    token = re.search(rb'name="csrf_token" value="([^"]+)"', login_page.data).group(1).decode()
+    response = client.post("/login", data={
+        "csrf_token": token, "username": "review_test", "password": "review-test-password"
+    })
+    assert response.status_code == 302
+    return client
+
+def test_synthetic_dashboard(review_dashboard, tmp_path, monkeypatch):
+    ui = review_dashboard
+    client = _authenticated_client(ui, tmp_path, monkeypatch)
     for route in ["/", "/_dash-layout", "/_dash-dependencies"]:
         assert client.get(route).status_code == 200
     assert b"Synthetic inputs and model" in client.get("/_dash-layout").data
@@ -78,9 +103,9 @@ def test_review_demo_profile_contract(review_dashboard, load_module):
                if isinstance(node, ui.dcc.Input))
 
 
-def test_manual_patient_submission(review_dashboard, monkeypatch):
+def test_manual_patient_submission(review_dashboard, monkeypatch, tmp_path):
     ui = review_dashboard
-    client = ui.app.server.test_client()
+    client = _authenticated_client(ui, tmp_path, monkeypatch)
     deps = client.get("/_dash-dependencies").get_json()
     callback = next(dep for dep in deps if dep["output"] == "manual-result.children")
     assert callback["inputs"] == [{"id": "manual-submit", "property": "n_clicks"}]
@@ -173,12 +198,13 @@ def test_manual_patient_submission(review_dashboard, monkeypatch):
 
 
 def test_temporary_clinician_workflow(monkeypatch, tmp_path, load_module):
-    # Redirect even the schema initialization that runs at module import.
-    connect = sqlite3.connect
-    monkeypatch.setattr(sqlite3, "connect", lambda path: connect(tmp_path / "review.sqlite"))
-    db = load_module("review_auth", "src/auth/db.py")
+    database = tmp_path / "review.sqlite"
+    db = load_module("review_auth", "src/auth/db.py", db_path=database)
+    db.init_db()
+    created = db.create_account("dr_sharma", "test-password", "Dr. Test User")
+    assert created["success"]
     assert db.validate_login("dr_sharma", "wrong") is None
-    clinician = db.validate_login("dr_sharma", "password123")
+    clinician = db.validate_login("dr_sharma", "test-password")
     doctor_id = clinician["id"]
     record_id = db.save_assessment(doctor_id, "Synthetic workflow example", 65, "Synthetic",
                                    25.0, "Moderate", "Example", "Synthetic record", {}, {})
