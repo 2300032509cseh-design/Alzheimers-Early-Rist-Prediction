@@ -37,6 +37,47 @@ def test_synthetic_dashboard(review_dashboard):
     assert "Prediction withheld" in invalid.children and panel is None and narrative is None
 
 
+def test_review_demo_profile_contract(review_dashboard, load_module):
+    ui = review_dashboard
+    loader = ui.svc.loader
+    splits = loader.get_multimodal_splits()
+    assert len(splits["test"]) == 2
+    assert len(splits["demo_patients"]) == 50
+    assert len(splits["validation_examples"]) == 1
+    assert splits["test"].iloc[0]["visualscan"] >= 0
+    assert splits["test"].iloc[1]["visualscan"] == -1
+    assert splits["validation_examples"].iloc[0]["visualscan"] == -1
+
+    second = loader.get_multimodal_splits()
+    import pandas as pd
+    pd.testing.assert_frame_equal(splits["demo_patients"], second["demo_patients"])
+    profiles = splits["demo_patients"]
+    fields = ["recuerdo1", "recuerdo2", "orientacion", "serial7", "visualscan",
+              "edad", "educacion", "n_sint_depr"]
+    assert profiles[fields].drop_duplicates().shape[0] == 50
+    bounds = {"recuerdo1": (0, 8), "recuerdo2": (0, 8), "orientacion": (0, 3),
+              "serial7": (0, 5), "visualscan": (0, 60), "edad": (50, 90),
+              "educacion": (0, 20), "n_sint_depr": (0, 9)}
+    for field, (low, high) in bounds.items():
+        assert profiles[field].between(low, high).all()
+
+    options = ui.pat_opts
+    assert len(options) == 50
+    assert len({option["label"] for option in options}) == 50
+    for index, (_, profile) in enumerate(profiles.iterrows()):
+        sliders = ui.sliders_for_patient(index)
+        values = {child.children[0].children[0].children: child.children[1].value
+                  for child in sliders}
+        for field, label, *_ in ui.SLIDER_FEATURES:
+            assert values[label] == profile[field]
+        reset = ui.reset_overrides(1, index)
+        assert list(reset) == [profile[field] for field, *_ in ui.SLIDER_FEATURES]
+
+    manual = ui.select_calculator_mode("manual")
+    assert all(getattr(node, "value", None) is None for node in manual._traverse()
+               if isinstance(node, ui.dcc.Input))
+
+
 def test_manual_patient_submission(review_dashboard, monkeypatch):
     ui = review_dashboard
     client = ui.app.server.test_client()

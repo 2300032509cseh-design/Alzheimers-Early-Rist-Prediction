@@ -38,6 +38,8 @@ else:
     svc = RiskService()
 splits    = svc.splits
 test_df   = svc.test_df
+demo_patients = splits.get("demo_patients", test_df)
+validation_examples = splits.get("validation_examples", test_df.iloc[1:2])
 train_df  = svc.train_df
 all_feats = svc.all_feats
 
@@ -150,17 +152,17 @@ def section_title(text, icon=""):
     })
 
 # ── Patient dropdown ──────────────────────────────────────────────────────────
-N_PAT    = CFG["dashboard"]["n_sample_patients"]
 pat_opts = []
-for i in range(min(N_PAT, len(test_df))):
-    r    = test_df.iloc[i]
-    age  = int(r["edad"]) if pd.notnull(r.get("edad")) else 65
-    rec2 = float(r["recuerdo2"]) if pd.notnull(r.get("recuerdo2")) else 4.0
-    if REVIEW_MODE:
-        label = "Synthetic case A" if i == 0 else "Synthetic case B (invalid visual scan)"
-        pat_opts.append({"label": label, "value": i})
-        continue
-    pat_opts.append({"label": f"Patient #{i+1} — Age {age} | Recall {rec2:.1f}/8", "value": i})
+patient_profiles = demo_patients if REVIEW_MODE else test_df
+for i, (_, row) in enumerate(patient_profiles.iterrows()):
+    age = int(row["edad"])
+    recall = float(row["recuerdo2"])
+    prefix = "Demo Patient" if REVIEW_MODE else "Patient"
+    number = f"{i + 1:02d}" if REVIEW_MODE else str(i + 1)
+    pat_opts.append({
+        "label": f"{prefix} #{number} ? Age {age} | Recall {recall:.1f}/8",
+        "value": i,
+    })
 
 SLIDER_FEATURES = [
     ("recuerdo2",   "Delayed Recall (0–8)",      0, 8,  0.5, 4.0),
@@ -364,21 +366,25 @@ def render_example_calculator():
         # Controls row
         html.Div(className="example-grid", children=[
             card([
-                section_title("Patient example"),
+                html.Div([
+                    section_title("Patient example"),
+                    html.Span("Synthetic demo patients — not real clinical records",
+                              className="demo-patient-label"),
+                ], className="card-heading"),
                 dcc.Dropdown(
                     id="patient-selector", options=pat_opts, value=0, clearable=False,
                     style={"fontSize": "15px"},
                 ),
                 html.Dl([
-                    html.Dt("Case A · Valid input"), html.Dd("Adjust the scores to explore a synthetic estimate."),
-                    html.Dt("Case B · Invalid input"), html.Dd("An out-of-range visual scan triggers abstention."),
+                    html.Dt("Demo patients"), html.Dd("Adjust scores to explore the synthetic demonstration."),
+                    html.Dt("Validation example"), html.Dd("An invalid visual scan triggers abstention."),
                 ], className="case-guide") if REVIEW_MODE else None,
             ]),
             card([
                 html.Div([section_title("Feature overrides"),
                           html.Button("Reset overrides", id="reset-overrides", n_clicks=0)],
                          className="card-heading"),
-                html.Div(id="slider-panel", children=_build_sliders(test_df.iloc[0])),
+                html.Div(id="slider-panel", children=_build_sliders(patient_profiles.iloc[0])),
             ]),
         ]),
 
@@ -451,7 +457,7 @@ def _build_sliders(row):
 def reset_overrides(clicks, index):
     if not clicks:
         raise dash.exceptions.PreventUpdate
-    row = test_df.iloc[index or 0]
+    row = patient_profiles.iloc[index or 0]
     return [_slider_value(row, feature, default) for feature, *_, default in SLIDER_FEATURES]
 
 
@@ -467,7 +473,7 @@ def update_slider_label(val):
 # ── Main prediction callback ──────────────────────────────────────────────────
 @app.callback(Output("slider-panel", "children"), Input("patient-selector", "value"))
 def sliders_for_patient(index):
-    return _build_sliders(test_df.iloc[index or 0])
+    return _build_sliders(patient_profiles.iloc[index or 0])
 
 
 @app.callback(
@@ -484,8 +490,16 @@ def sliders_for_patient(index):
     Input("xai-tabs", "value"),
 )
 def update_patient_view(pat_idx, s_rec2, s_rec1, s_ori, s_ser7, s_edu, s_dep, xai_tab):
-    # Build patient dataframe
-    base_row = test_df.iloc[pat_idx].copy() if pat_idx is not None else test_df.iloc[0].copy()
+    # The legacy validation callback passes index 1 with no slider overrides.
+    # Keep that pathway on the original two-row test collection while normal
+    # selector callbacks resolve against the 50 valid demo profiles.
+    legacy_validation = (
+        REVIEW_MODE and pat_idx == 1
+        and all(value is None for value in
+                (s_rec2, s_rec1, s_ori, s_ser7, s_edu, s_dep))
+    )
+    source = test_df if legacy_validation else patient_profiles
+    base_row = source.iloc[pat_idx].copy() if pat_idx is not None else source.iloc[0].copy()
     p_df     = pd.DataFrame([base_row])
 
     overrides = {

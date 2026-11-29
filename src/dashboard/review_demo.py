@@ -18,7 +18,21 @@ class SyntheticReviewLoader:
             frame["dementia_risk"] = (frame.recuerdo2 + rng.normal(0, 2, n) < 4).astype(int)
             return frame
 
-        train, calibration, examples = sample(320), sample(120), sample(2)
-        examples.loc[1, "visualscan"] = -1  # deliberate abstention case
-        return {"train": train, "calib": calibration, "test": examples,
-                "all_features": list(limits), "feature_domains": {"cognitive": cognitive}}
+        train, calibration = sample(320), sample(120)
+        test = sample(2)
+        test.loc[1, "visualscan"] = -1  # preserve the established invalid case
+        demo_patients = sample(50)
+        demo_patients.loc[0] = test.loc[0]
+        demo_patients["dementia_risk"] = (
+            demo_patients["recuerdo2"] < 4
+        ).astype(int)
+        validation_examples = test.iloc[[1]].copy()
+        return {
+            "train": train,
+            "calib": calibration,
+            "test": test,
+            "demo_patients": demo_patients,
+            "validation_examples": validation_examples,
+            "all_features": list(limits),
+            "feature_domains": {"cognitive": cognitive},
+        }

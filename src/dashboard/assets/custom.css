@@ -406,3 +406,7 @@ hr {
   .mode-switch { display: flex; }
   .mode-switch label { padding-inline: 8px; }
 }
+
+.demo-patient-label { color: #075e57; background: #e1f3ef; border: 1px solid #a5d8cf; border-radius: 6px; padding: 4px 9px; font-size: 13px; font-weight: 700; white-space: nowrap; }
+
+.case-guide-disclosure { display: inline-block; color: #075e57; background: #e1f3ef; border: 1px solid #a5d8cf; border-radius: 6px; padding: 5px 9px; font-weight: 700; }
