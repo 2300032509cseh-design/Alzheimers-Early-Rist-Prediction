@@ -24,6 +24,7 @@ from src.data.feature_expansion import (
     SES_COLS, EXTENDED_BEHAV_COLS, TRAJECTORY_COLS, INTERACTION_COLS
 )
 from src.data.feature_registry import COGNITIVE, DEMOGRAPHIC, CLINICAL, BEHAVIORAL
+from src.evaluation.fairness_audit import SubgroupFairnessAuditor
 from src.models.calibration_layer import ProbabilityCalibrator
 
 TARGET = "dementia_risk"
@@ -34,22 +35,8 @@ def _ece(y, p, n_bins=10):
 
 
 def _eq_odds(df, probs):
-    y   = df[TARGET].values
-    sex = df["sex_label"].values if "sex_label" in df.columns else np.zeros(len(df))
-    tpr_gap = fpr_gap = 0.0
-    tprs, fprs = {}, {}
-    for grp in np.unique(sex):
-        m  = sex == grp
-        yg = y[m]; pg = probs[m]
-        pred = (pg >= 0.5).astype(int)
-        tp = ((pred==1)&(yg==1)).sum(); fp = ((pred==1)&(yg==0)).sum()
-        fn = ((yg==1)&(pred==0)).sum(); tn = ((yg==0)&(pred==0)).sum()
-        tprs[grp] = tp/(tp+fn+1e-9)
-        fprs[grp] = fp/(fp+tn+1e-9)
-    if len(tprs) == 2:
-        vals = list(tprs.values()); tpr_gap = abs(vals[0]-vals[1])
-        vals = list(fprs.values()); fpr_gap = abs(vals[0]-vals[1])
-    return round(tpr_gap+fpr_gap, 5)
+    audit = SubgroupFairnessAuditor().evaluate_subgroup_fairness(df, probs, "sex_label", TARGET)
+    return audit["equalized_odds_gap"]
 
 
 def train_eval(tr, ca, te, feats, label):
@@ -133,8 +120,8 @@ def run_expanded_ablation(out="results/ablation_expanded_report.json"):
     for lbl, feats in sets.items():
         r = train_eval(tr, ca, te, list(dict.fromkeys(feats)), lbl)
         results[lbl] = r
-        print(f"{lbl:<35} {r.get('auroc',0):>7.4f} {r.get('ece',0):>7.4f} "
-              f"{r.get('eo_gap',0):>7.4f} {r.get('n_features',0):>5}")
+        print(f"{lbl:<35} {r.get('auroc')!s:>8} {r.get('ece')!s:>8} "
+              f"{r.get('eo_gap')!s:>8} {r.get('n_features',0):>5}")
     print("=" * 65)
 
     os.makedirs(os.path.dirname(out), exist_ok=True)

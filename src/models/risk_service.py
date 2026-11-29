@@ -57,24 +57,22 @@ class RiskService:
     batch  = svc.predict_batch(df)   # many patients (vectorised)
     """
 
-    def __init__(self, calibration_method: str = "isotonic"):
+    def __init__(self, calibration_method: str = "isotonic", *, loader=None):
         self.calibration_method = calibration_method
+        self.loader = MHASDatasetLoader() if loader is None else loader
         self._load_and_train()
 
     # ── Startup: train once ──────────────────────────────────────────────────
 
     def _load_and_train(self):
         print("[RiskService] Loading dataset and training model…")
-        self.loader = MHASDatasetLoader()
         self.splits = self.loader.get_multimodal_splits()
         self.train_df  = self.splits["train"]
         self.calib_df  = self.splits["calib"]
         self.test_df   = self.splits["test"]
         self.all_feats = self.splits["all_features"]
 
-        self.model = MultimodalCalibratedModel(**{
-            k: v for k, v in CFG["lgbm"].items() if k != "verbose"
-        })
+        self.model = MultimodalCalibratedModel.from_config()
         self.model.fit(self.train_df, self.calib_df, self.all_feats)
 
         # NarrativeSHAPEngine: pass training split for median imputation + spread calibration
@@ -92,6 +90,12 @@ class RiskService:
 
         self.cognitive_features = CFG["abstention"]["cognitive_features"]
         self.min_cog = CFG["abstention"]["min_cognitive_features"]
+        self.cognitive_ranges = {
+            "recuerdo1": (0, 8), "recuerdo2": (0, 8),
+            "copiafiguras1": (0, 2), "copiafiguras2": (0, 2),
+            "visualscan": (0, 60), "orientacion": (0, 3),
+            "serial7": (0, 5), "composite_cog_score": None,
+        }
         self.bio_ranges = CFG["biomarker_ranges"]
 
         print("[RiskService] Ready.")
@@ -119,13 +123,38 @@ class RiskService:
                     )
         return errors
 
+    def _cognitive_input_errors(self, row: Dict[str, Any]) -> List[str]:
+        errors = []
+        valid_count = 0
+        for feature in self.cognitive_features:
+            if feature not in row:
+                continue
+            if row[feature] is None:
+                errors.append(f"{feature} is missing.")
+                continue
+            try:
+                value = float(row[feature])
+            except (TypeError, ValueError, OverflowError):
+                errors.append(f"{feature} must be a numeric cognitive score.")
+                continue
+            if not np.isfinite(value):
+                errors.append(f"{feature} must be finite.")
+                continue
+            limits = self.cognitive_ranges.get(feature)
+            if limits and not limits[0] <= value <= limits[1]:
+                errors.append(f"{feature} must be between {limits[0]} and {limits[1]}.")
+                continue
+            valid_count += 1
+        if valid_count < self.min_cog:
+            errors.append(
+                f"At least {self.min_cog} valid cognitive scores are required. "
+                f"Received {valid_count}."
+            )
+        return errors
+
     def _check_abstention(self, row: Dict[str, Any]) -> bool:
-        """Return True if too few cognitive features are present to predict."""
-        known_cog = sum(
-            1 for f in self.cognitive_features
-            if f in row and row[f] is not None
-        )
-        return known_cog < self.min_cog
+        """Return True unless the minimum number of cognitive values are valid."""
+        return bool(self._cognitive_input_errors(row))
 
     def validate_batch(
         self, df: pd.DataFrame
@@ -215,20 +244,18 @@ class RiskService:
         if bio_errors:
             return {"error": True, "messages": bio_errors}
 
-        # Abstention check
-        if self._check_abstention(row):
+        cognitive_errors = self._cognitive_input_errors(row)
+        if cognitive_errors:
             return {
                 "abstain": True,
-                "reason": (
-                    "Insufficient information for a risk estimate — "
-                    "cognitive assessment required. "
-                    f"At least {self.min_cog} cognitive test scores must be provided."
-                ),
+                "reason": "Prediction withheld. " + " ".join(cognitive_errors),
+                "messages": cognitive_errors,
             }
 
         # Build matrix (impute unknowns with training medians)
         df_row = pd.DataFrame([{
-            f: row.get(f) for f in self.all_feats
+            f: float(row[f]) if f in self.cognitive_features and row.get(f) is not None
+            else row.get(f) for f in self.all_feats
         }])
         X, known_mask_df = self.build_matrix_with_unknowns(df_row)
         known_mask_dict = known_mask_df.iloc[0].to_dict()

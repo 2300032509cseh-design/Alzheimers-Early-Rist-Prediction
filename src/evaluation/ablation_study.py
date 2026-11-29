@@ -26,6 +26,7 @@ from sklearn.metrics import roc_auc_score, brier_score_loss
 from src.data.dataset_loader import MHASDatasetLoader
 from src.data.feature_registry import MODALITY_SETS, BIOLOGICAL, TARGET
 from src.data.biological_features import add_simulated_biological_block, log_transform_biomarkers
+from src.evaluation.fairness_audit import SubgroupFairnessAuditor
 from src.models.calibration_layer import ProbabilityCalibrator
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -35,39 +36,8 @@ def _ece(y_true: np.ndarray, probs: np.ndarray, n_bins: int = 10) -> float:
 
 
 def _eq_odds_gap(df: pd.DataFrame, probs: np.ndarray, target: str = TARGET) -> dict:
-    """Returns TPR gap and FPR gap between Male / Female subgroups."""
-    y = df[target].values
-    sex = df["sex_label"].values
-    tprs, fprs, aurocs = {}, {}, {}
-    for grp in ["Male", "Female"]:
-        mask = sex == grp
-        if mask.sum() < 10:
-            continue
-        yg, pg = y[mask], probs[mask]
-        thresh = 0.5
-        pred = (pg >= thresh).astype(int)
-        tp = ((pred == 1) & (yg == 1)).sum()
-        fp = ((pred == 1) & (yg == 0)).sum()
-        fn = ((yg == 1) & (pred == 0)).sum()
-        tn = ((yg == 0) & (pred == 0)).sum()
-        tprs[grp] = tp / (tp + fn + 1e-9)
-        fprs[grp] = fp / (fp + tn + 1e-9)
-        if yg.sum() > 0 and (1 - yg).sum() > 0:
-            aurocs[grp] = roc_auc_score(yg, pg)
-        else:
-            aurocs[grp] = float("nan")
-
-    tpr_gap = abs(tprs.get("Male", 0) - tprs.get("Female", 0))
-    fpr_gap = abs(fprs.get("Male", 0) - fprs.get("Female", 0))
-    eq_odds = tpr_gap + fpr_gap
-    worst_auroc = min(aurocs.values()) if aurocs else float("nan")
-    return {
-        "tpr_gap": round(tpr_gap, 5),
-        "fpr_gap": round(fpr_gap, 5),
-        "equalized_odds_gap": round(eq_odds, 5),
-        "worst_subgroup_auroc": round(worst_auroc, 5),
-        "subgroup_aurocs": {k: round(v, 5) for k, v in aurocs.items()},
-    }
+    audit = SubgroupFairnessAuditor().evaluate_subgroup_fairness(df, probs, "sex_label", target)
+    return {**audit, "subgroup_aurocs": {g: v["auroc"] for g, v in audit["subgroups"].items()}}
 
 
 def _filter_to_available(feat_list: list, df: pd.DataFrame) -> list:
@@ -172,9 +142,10 @@ def run_ablation(output_path: str = "results/ablation_report.json") -> dict:
     train_df, calib_df, test_df = splits["train"], splits["calib"], splits["test"]
 
     # Add simulated biological block to all three splits (same seed → consistent IDs)
-    train_df = add_simulated_biological_block(train_df, seed=42)
-    calib_df = add_simulated_biological_block(calib_df, seed=43)
-    test_df = add_simulated_biological_block(test_df, seed=44)
+    bio_reference = train_df
+    train_df = add_simulated_biological_block(train_df, seed=42, reference=bio_reference)
+    calib_df = add_simulated_biological_block(calib_df, seed=43, reference=bio_reference)
+    test_df = add_simulated_biological_block(test_df, seed=44, reference=bio_reference)
 
     # Log-transform plasma biomarkers
     train_df = log_transform_biomarkers(train_df)
@@ -188,7 +159,7 @@ def run_ablation(output_path: str = "results/ablation_report.json") -> dict:
         results[label] = res
         print(f"   AUROC (ISO): {res.get('isotonic_calibrated', {}).get('auroc', 'n/a'):.4f}"
               f"  |  ECE: {res.get('isotonic_calibrated', {}).get('ece', 'n/a'):.4f}"
-              f"  |  EO-gap: {res.get('fairness', {}).get('equalized_odds_gap', 'n/a'):.4f}")
+              f"  |  EO-gap: {res.get('fairness', {}).get('equalized_odds_gap')}")
 
     # Summary table
     print("\n" + "=" * 60)
@@ -197,8 +168,8 @@ def run_ablation(output_path: str = "results/ablation_report.json") -> dict:
     for lbl, r in results.items():
         iso = r.get("isotonic_calibrated", {})
         fair = r.get("fairness", {})
-        print(f"{lbl:<28} {iso.get('auroc', 0):>8.4f} {iso.get('ece', 0):>8.4f} "
-              f"{fair.get('equalized_odds_gap', 0):>8.4f} {r.get('n_features', 0):>7}")
+        print(f"{lbl:<28} {iso.get('auroc')!s:>8} {iso.get('ece')!s:>8} "
+              f"{fair.get('equalized_odds_gap')!s:>8} {r.get('n_features', 0):>7}")
     print("=" * 60)
 
     # Persist

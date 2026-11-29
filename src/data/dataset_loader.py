@@ -34,7 +34,31 @@ class MHASDatasetLoader:
         df = pd.read_stata(target_path)
         return df
 
-    def preprocess_data(self, df: pd.DataFrame) -> pd.DataFrame:
+    @staticmethod
+    def _cognitive_features(data, reference, columns):
+        """Fit imputation and score references on reference rows, then transform data."""
+        fitted = {}
+        for col in columns:
+            if col not in data:
+                continue
+            medians = reference.groupby("age_group", observed=False)[col].median()
+            def age_fill(frame):
+                return frame[col].where(frame["age_group"].notna()).fillna(
+                    frame["age_group"].map(medians).astype(float)
+                )
+            train_values = age_fill(reference)
+            fallback = train_values.median()
+            values = age_fill(data).fillna(fallback)
+            fitted[col] = (values, train_values.fillna(fallback))
+        weights = {"recuerdo1": 1.0, "recuerdo2": 1.5, "orientacion": 1.2, "visualscan": 0.8}
+        score = 0.0
+        for col, weight in weights.items():
+            values, train = fitted[col]
+            score += weight * ((values - train.mean()) / (train.std() + 1e-6))
+        return {col: values for col, (values, _) in fitted.items()}, score / 4.5
+
+    def preprocess_data(self, df: pd.DataFrame, *, training_positions=None) -> pd.DataFrame:
+        """For a standalone cohort, use it as reference. Split callers supply training positions."""
         data = df.copy()
 
         # Clean binary / categorical variables
@@ -66,41 +90,48 @@ class MHASDatasetLoader:
         # edo_civil (marital status) and salud (self-rated health) — in registry
         for col in ["edo_civil", "salud"]:
             if col in data.columns:
-                data[col] = pd.to_numeric(data[col], errors='coerce').fillna(data[col].median() if data[col].dtype != object else 3.0)
+                values = pd.to_numeric(data[col], errors="coerce")
+                reference = values if training_positions is None else values.iloc[training_positions]
+                data[col] = values.fillna(3.0 if data[col].dtype == object else reference.median())
 
         # Impute missing cognitive features with median by age group
         data["age_group"] = pd.cut(data["edad"], bins=[0, 60, 70, 80, 120], labels=["<60", "60-69", "70-79", "80+"])
-        for col in cog_cols:
-            if col not in data.columns:
-                continue
-            data[col] = data.groupby("age_group", observed=False)[col].transform(lambda x: x.fillna(x.median()))
-            data[col] = data[col].fillna(data[col].median())
+        reference = data if training_positions is None else data.iloc[training_positions]
+        imputed, predictor_score = self._cognitive_features(data, reference, cog_cols)
+        # The original research outcome uses a cohort-relative composite. Its separate
+        # reference is used only to create labels, never to populate model features.
+        if training_positions is None:
+            label_score = predictor_score
+        else:
+            _, label_score = self._cognitive_features(
+                data, data, ["recuerdo1", "recuerdo2", "orientacion", "visualscan"]
+            )
+        for col, values in imputed.items():
+            data[col] = values
 
         # Impute clinical features
         for col in self.feature_domains["clinical"]:
             if col in data.columns:
                 data[col] = pd.to_numeric(data[col], errors='coerce').fillna(0)
 
-        # Derive composite cognitive score (normalized sum)
-        z_rec1 = (data["recuerdo1"] - data["recuerdo1"].mean()) / (data["recuerdo1"].std() + 1e-6)
-        z_rec2 = (data["recuerdo2"] - data["recuerdo2"].mean()) / (data["recuerdo2"].std() + 1e-6)
-        z_orient = (data["orientacion"] - data["orientacion"].mean()) / (data["orientacion"].std() + 1e-6)
-        z_scan = (data["visualscan"] - data["visualscan"].mean()) / (data["visualscan"].std() + 1e-6)
-
-        composite_cog = (z_rec1 + z_rec2*1.5 + z_orient*1.2 + z_scan*0.8) / 4.5
-        data["composite_cog_score"] = composite_cog
+        data["composite_cog_score"] = predictor_score
 
         # Target variable: Dementia Risk (1 = High Risk / Impaired, 0 = Normal / Low Risk)
         iadl_abvd = data["n_aivd"] + data["n_abvd"]
         memoria_poor = data["memoria"].astype(str).str.contains("Poor", case=False, na=False)
         
-        dementia_risk = (composite_cog < -0.85) | ((composite_cog < -0.4) & (iadl_abvd > 0)) | memoria_poor
+        dementia_risk = (label_score < -0.85) | ((label_score < -0.4) & (iadl_abvd > 0)) | memoria_poor
         data["dementia_risk"] = dementia_risk.astype(int)
 
         # Subgroup labels for fairness auditing
         data["sex_label"] = np.where(data["sexo"] == 1, "Male", "Female")
-        data["age_subgroup"] = data["age_group"].astype(str)
+        audit_age = pd.to_numeric(df["edad"], errors="coerce")
+        data["age_subgroup"] = pd.cut(audit_age.where(audit_age.between(1, 120)),
+                                      [0, 60, 70, 80, np.inf], right=False,
+                                      labels=["<60", "60-69", "70-79", "80+"])
         data["edu_subgroup"] = np.where(data["educacion"] < 6, "Low Educ (<6 yrs)", "High Educ (>=6 yrs)")
+        data.loc[df["sexo"].isna(), "sex_label"] = None
+        data.loc[pd.to_numeric(df["educacion"], errors="coerce").isna(), "edu_subgroup"] = None
         data["locality_subgroup"] = np.where(data["urbano"] == 1, "Urban", "Rural")
 
         return data
@@ -112,7 +143,7 @@ class MHASDatasetLoader:
         include_expanded: bool = True,
     ) -> Dict[str, pd.DataFrame]:
         """
-        Returns leakage-resistant 70/15/15 train/calib/test splits.
+        Returns the original seeded 70/15/15 row split with training-referenced predictors.
 
         Parameters
         ----------
@@ -123,13 +154,8 @@ class MHASDatasetLoader:
                              as '(biological block: simulated)'.
         """
         df = self.load_raw_data()
-        processed_df = self.preprocess_data(df)
-
-        # Shuffle with fixed seed for leakage prevention
-        np.random.seed(seed)
-        shuffled_indices = np.random.permutation(len(processed_df))
-
-        n_total = len(processed_df)
+        n_total = len(df)
+        shuffled_indices = np.random.RandomState(seed).permutation(n_total)
         n_train = int(0.70 * n_total)
         n_calib = int(0.15 * n_total)
 
@@ -137,6 +163,7 @@ class MHASDatasetLoader:
         calib_idx = shuffled_indices[n_train:n_train + n_calib]
         test_idx  = shuffled_indices[n_train + n_calib:]
 
+        processed_df = self.preprocess_data(df, training_positions=train_idx)
         train_df = processed_df.iloc[train_idx].copy().reset_index(drop=True)
         calib_df = processed_df.iloc[calib_idx].copy().reset_index(drop=True)
         test_df  = processed_df.iloc[test_idx].copy().reset_index(drop=True)
@@ -146,9 +173,10 @@ class MHASDatasetLoader:
             from src.data.biological_features import (
                 add_simulated_biological_block, log_transform_biomarkers
             )
-            train_df = log_transform_biomarkers(add_simulated_biological_block(train_df, seed=42))
-            calib_df = log_transform_biomarkers(add_simulated_biological_block(calib_df, seed=43))
-            test_df  = log_transform_biomarkers(add_simulated_biological_block(test_df,  seed=44))
+            bio_reference = train_df
+            train_df = log_transform_biomarkers(add_simulated_biological_block(train_df, seed=42, reference=bio_reference))
+            calib_df = log_transform_biomarkers(add_simulated_biological_block(calib_df, seed=43, reference=bio_reference))
+            test_df  = log_transform_biomarkers(add_simulated_biological_block(test_df,  seed=44, reference=bio_reference))
 
         # Optionally apply Tier-1 feature expansion (all real MHAS columns)
         if include_expanded:
@@ -170,6 +198,7 @@ class MHASDatasetLoader:
             all_features = get_expanded_feature_list(train_df, all_features)
 
         return {
+            "source_positions": {"train": train_idx, "calib": calib_idx, "test": test_idx},
             "train":          train_df,
             "calib":          calib_df,
             "test":           test_df,

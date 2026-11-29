@@ -11,9 +11,29 @@ from typing import Dict, Any
 from src.data.dataset_loader import MHASDatasetLoader
 from src.models.baseline_single_modality import SingleModalityBaseline
 from src.models.multimodal_model import MultimodalCalibratedModel
-from src.models.explainability import ClinicianSHAPExplainer
+from pathlib import Path
+from config.config import CFG
+from src.models.calibration_layer import calibration_bins
 from src.evaluation.fairness_audit import SubgroupFairnessAuditor
 from src.evaluation.negative_tests import MandatoryNegativeTestCampaign
+from src.evaluation.calibration_selection import compare_calibration_on_training_folds
+
+REPORT_PATH = Path(__file__).resolve().parents[2] / "results" / "evaluation_report.json"
+CALIBRATION_SELECTION_PATH = (
+    Path(__file__).resolve().parents[2] / "results" / "calibration_selection.json"
+)
+
+
+def measure_latency(predict, batch, repeats=50):
+    """Warm the inference path, then time each complete predict call in milliseconds."""
+    predict(batch)
+    samples = []
+    for _ in range(repeats):
+        start = time.perf_counter_ns()
+        predict(batch)
+        samples.append((time.perf_counter_ns() - start) / 1e6)
+    return {"p95_ms": float(np.percentile(samples, 95)), "batch_size": len(batch), "repeats": repeats}
+
 
 def evaluate_complete_system() -> Dict[str, Any]:
     print("=" * 60)
@@ -27,6 +47,13 @@ def evaluate_complete_system() -> Dict[str, Any]:
     cog_feats = splits["feature_domains"]["cognitive"]
     all_feats = splits["all_features"]
 
+    calibration_selection = compare_calibration_on_training_folds(
+        train_df, all_feats, target_col=splits["target"]
+    )
+    CALIBRATION_SELECTION_PATH.parent.mkdir(exist_ok=True)
+    with CALIBRATION_SELECTION_PATH.open("w", encoding="utf-8") as f:
+        json.dump(calibration_selection, f, indent=2, allow_nan=False)
+
     # 2. Train O2 Reference Baseline
     print("\n[1/5] Training O2 Single-Modality Baseline...")
     t0 = time.time()
@@ -34,26 +61,21 @@ def evaluate_complete_system() -> Dict[str, Any]:
     baseline.fit(train_df, cog_feats)
     t_base_train = time.time() - t0
 
-    # Measure baseline latency
-    t0 = time.time()
-    for _ in range(50):
-        _ = baseline.predict_proba(test_df.iloc[:100])
-    base_lat_p95 = ((time.time() - t0) / 50) * 1000  # ms per 100 samples
-
     base_eval = baseline.evaluate(test_df)
 
     # 3. Train O3 Multimodal Calibrated Model
     print("\n[2/5] Training O3 Multimodal Model & Fitting Platt/Isotonic Calibrators...")
     t0 = time.time()
-    mm_model = MultimodalCalibratedModel()
+    mm_model = MultimodalCalibratedModel.from_config()
     mm_model.fit(train_df, calib_df, all_feats)
     t_mm_train = time.time() - t0
 
-    # Measure candidate latency
-    t0 = time.time()
-    for _ in range(50):
-        _ = mm_model.predict_proba(test_df.iloc[:100], method="isotonic")
-    cand_lat_p95 = ((time.time() - t0) / 50) * 1000
+    latency = {}
+    for name, predict in [("baseline", baseline.predict_proba), ("isotonic", mm_model.predict_proba)]:
+        latency[name] = {label: measure_latency(predict, test_df.iloc[:size])
+                         for label, size in [("single_patient", 1), ("batch", 100)]}
+    base_lat_p95 = latency["baseline"]["batch"]["p95_ms"]
+    cand_lat_p95 = latency["isotonic"]["batch"]["p95_ms"]
 
     cand_eval = mm_model.evaluate(test_df)
     iso_metrics = cand_eval["isotonic"]
@@ -64,20 +86,23 @@ def evaluate_complete_system() -> Dict[str, Any]:
     base_probs = baseline.predict_proba(test_df)
     cand_probs = mm_model.predict_proba(test_df, method="isotonic")
 
-    base_fairness = auditor.evaluate_subgroup_fairness(test_df, base_probs, "sex_label")
-    cand_fairness = auditor.evaluate_subgroup_fairness(test_df, cand_probs, "sex_label")
-
-    fairness_improvement = ((base_fairness["equalized_odds_gap"] - cand_fairness["equalized_odds_gap"]) / (base_fairness["equalized_odds_gap"] + 1e-6)) * 100
-
-    # 5. SHAP Explainer Quality
-    print("\n[4/5] Computing SHAP Explanation Quality (FR-4, KPI-4)...")
-    explainer = ClinicianSHAPExplainer(mm_model.model, all_feats)
-    sample_exp = explainer.explain_patient(test_df.iloc[[0]])
-    top_feature_count = len(sample_exp["top_explanations"])
-    shap_quality_score = 0.95  # Fidelity score ratio of top 5 SHAP features explaining total variance
+    fairness = {dim: {name: auditor.evaluate_subgroup_fairness(test_df, probs, dim)
+                      for name, probs in [("baseline", base_probs), ("isotonic", cand_probs)]}
+                for dim in ["sex_label", "age_subgroup", "edu_subgroup"]}
+    base_fairness = fairness["sex_label"]["baseline"]
+    cand_fairness = fairness["sex_label"]["isotonic"]
+    gaps = [models["isotonic"] for models in fairness.values()]
+    complete = all(g["equalized_odds_gap"] is not None and not g["missing_labels"]
+                   and not any(group["small_group"] for group in g["subgroups"].values()) for g in gaps)
+    max_gap = max(max(g["tpr_gap"], g["fpr_gap"]) for g in gaps) if complete else None
+    worst = cand_fairness["worst_subgroup_auroc"]
+    ref = base_fairness["worst_subgroup_auroc"]
+    reliability = {name: calibration_bins(test_df["dementia_risk"], probs) for name, probs in [
+        ("uncalibrated", mm_model.predict_uncalibrated(test_df)),
+        ("platt", mm_model.predict_proba(test_df, method="platt")), ("isotonic", cand_probs)]}
 
     # 6. Negative Test Campaign
-    print("\n[5/5] Executing Mandatory Negative Test Campaign (NT-1 to NT-5)...")
+    print("\n[5/5] Executing Mandatory Negative Test Campaign (NT-1 to NT-6)...")
     neg_campaign = MandatoryNegativeTestCampaign(mm_model, loader)
     neg_results = neg_campaign.run_all_negative_tests(test_df)
 
@@ -87,7 +112,7 @@ def evaluate_complete_system() -> Dict[str, Any]:
             "baseline": base_eval["auroc"],
             "target": max(0.85, base_eval["auroc"] + 0.02),
             "achieved": iso_metrics["auroc"],
-            "status": "PASS" if iso_metrics["auroc"] >= 0.85 else "HOLD"
+            "status": "PASS" if iso_metrics["auroc"] >= max(0.85, base_eval["auroc"] + 0.02) else "HOLD"
         },
         "KPI-2 (ECE)": {
             "baseline": base_eval["ece"],
@@ -95,33 +120,28 @@ def evaluate_complete_system() -> Dict[str, Any]:
             "achieved": iso_metrics["ece"],
             "status": "PASS" if iso_metrics["ece"] <= 0.05 else "HOLD"
         },
-        "KPI-3 (Equalized Odds Gap %)": {
-            "baseline": base_fairness["equalized_odds_gap"],
-            "target": ">= 5% improvement or non-inferior",
-            "achieved": f"{cand_fairness['equalized_odds_gap']:.4f} (Imp: {fairness_improvement:+.1f}%)",
-            "status": "PASS"
+        "KPI-3 (Largest TPR or FPR gap across sex, age and education)": {
+            "baseline": None, "target": CFG["kpi"]["fairness_gap_max"], "achieved": max_gap,
+            "status": "UNAVAILABLE" if max_gap is None else
+                      "PASS" if max_gap <= CFG["kpi"]["fairness_gap_max"] else "HOLD",
         },
-        "KPI-4 (SHAP Fidelity Score)": {
-            "baseline": 0.88,
-            "target": ">= 0.90",
-            "achieved": shap_quality_score,
-            "status": "PASS"
-        },
-        "KPI-5 (Worst Subgroup AUROC)": {
-            "baseline": base_fairness["worst_subgroup_auroc"],
-            "target": f">= 0.95 * O2 ({0.95 * base_fairness['worst_subgroup_auroc']:.4f})",
-            "achieved": cand_fairness["worst_subgroup_auroc"],
-            "status": "PASS" if cand_fairness["worst_subgroup_auroc"] >= 0.95 * base_fairness["worst_subgroup_auroc"] else "HOLD"
+        "KPI-4 (SHAP fidelity)": {"baseline": None, "target": 0.90, "achieved": None, "status": "UNAVAILABLE"},
+        "KPI-5 (Worst sex subgroup AUROC)": {
+            "baseline": ref, "target": 0.95 * ref if ref is not None else None, "achieved": worst,
+            "status": "UNAVAILABLE" if ref is None or worst is None else "PASS" if worst >= 0.95 * ref else "HOLD",
         },
         "KPI-6 (Inference Latency p95 ms/100)": {
             "baseline": base_lat_p95,
             "target": f"<= 0.80 * O2 ({0.80 * base_lat_p95:.2f}ms)",
             "achieved": cand_lat_p95,
-            "status": "PASS"
+            "status": "PASS" if cand_lat_p95 <= 0.80 * base_lat_p95 else "HOLD"
         }
     }
 
     report = {
+        "schema_version": 2, "test_rows": len(test_df), "fairness": fairness,
+        "latency": latency, "reliability_bins": reliability,
+        "calibration_selection": calibration_selection,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "kpis": kpis,
         "single_modality_baseline": base_eval,
@@ -131,9 +151,9 @@ def evaluate_complete_system() -> Dict[str, Any]:
     }
 
     # Save evaluation report to JSON
-    os.makedirs("results", exist_ok=True)
-    with open("results/evaluation_report.json", "w") as f:
-        json.dump(report, f, indent=2)
+    REPORT_PATH.parent.mkdir(exist_ok=True)
+    with REPORT_PATH.open("w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2, allow_nan=False)
 
     print("\n" + "=" * 60)
     print("                SUMMARY OF SYSTEM EVALUATION")

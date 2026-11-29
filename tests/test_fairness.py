@@ -47,3 +47,37 @@ def test_worst_subgroup_auroc(auditor, splits, trained_model):
     worst   = result.get("worst_subgroup_auroc", 0)
     assert worst >= 0.95 * o2_auroc, \
         f"Worst subgroup AUROC {worst:.4f} < 95% × O2 {o2_auroc:.4f}"
+
+
+def test_rates_and_undefined_groups(auditor):
+    import pandas as pd
+    frame = pd.DataFrame({"group": ["A", "A", "B", "B", None], "dementia_risk": [1, 0, 1, 0, 0]})
+    p = np.array([0.5, 0, 0, 1, 0])
+    audit = auditor.evaluate_subgroup_fairness(frame, p, "group")
+    assert audit["tpr_gap"] == audit["fpr_gap"] == 1
+    assert audit["equalized_odds_gap"] == 2 and audit["missing_labels"] == 1
+    assert audit["subgroups"]["A"]["small_group"]
+    single = auditor.evaluate_subgroup_fairness(frame.iloc[:1], p[:1], "group")
+    assert single["subgroups"]["A"]["fpr"] is None and single["equalized_odds_gap"] is None
+    missing = auditor.evaluate_subgroup_fairness(frame, p, "sex_label")
+    assert missing["absent_groups"] == ["Female", "Male"] and missing["missing_labels"] == 5
+
+
+def test_audit_age_boundaries_and_missing_labels():
+    from src.data.dataset_loader import MHASDatasetLoader
+    loader = MHASDatasetLoader()
+    sample = loader.load_raw_data().iloc[:5].copy()
+    sample["edad"] = [59, 60, 70, 80, np.nan]
+    sample.loc[sample.index[-1], ["sexo", "educacion"]] = np.nan
+    processed = loader.preprocess_data(sample)
+    assert list(processed["age_subgroup"].iloc[:4]) == ["<60", "60-69", "70-79", "80+"]
+    assert processed.iloc[-1][["age_subgroup", "sex_label", "edu_subgroup"]].isna().all()
+
+
+def test_ablation_auditors_match(auditor):
+    from src.evaluation.ablation_expanded import _eq_odds
+    from src.evaluation.ablation_study import _eq_odds_gap
+    frame = pd.DataFrame({"sex_label": ["Male", "Male", "Female", "Female"], "dementia_risk": [1,0,1,0]})
+    p = np.array([1, 0, 0, 1])
+    assert _eq_odds(frame, p) == _eq_odds_gap(frame, p)["equalized_odds_gap"] == 2
+    assert _eq_odds(frame.iloc[:2], p[:2]) is None

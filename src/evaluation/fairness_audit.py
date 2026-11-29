@@ -24,59 +24,41 @@ class SubgroupFairnessAuditor:
         target_col: str = "dementia_risk"
     ) -> Dict[str, Any]:
         
-        df_eval = df.copy()
-        df_eval["y_prob"] = y_prob
-        df_eval["y_pred"] = (y_prob >= self.threshold).astype(int)
-        
-        subgroups = df_eval[subgroup_col].dropna().unique()
-        subgroup_metrics = {}
-
-        tprs = []
-        fprs = []
-        aurocs = []
-
-        for sg in subgroups:
-            sub_df = df_eval[df_eval[subgroup_col] == sg]
-            if len(sub_df) == 0:
-                continue
-
-            y_true = sub_df[target_col].values
-            y_pred = sub_df["y_pred"].values
-            y_p = sub_df["y_prob"].values
-
-            tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
-
-            tpr = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-            fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
-            precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-            auroc = roc_auc_score(y_true, y_p) if len(np.unique(y_true)) > 1 else 0.5
-
-            tprs.append(tpr)
-            fprs.append(fpr)
-            aurocs.append(auroc)
-
-            subgroup_metrics[str(sg)] = {
-                "n_samples": len(sub_df),
-                "prevalence": float(y_true.mean()),
-                "tpr": float(tpr),
-                "fpr": float(fpr),
-                "precision": float(precision),
-                "auroc": float(auroc)
+        y = df[target_col].to_numpy()
+        probs = np.asarray(y_prob, dtype=float)
+        if probs.shape != y.shape or not np.isin(y, [0, 1]).all() or not np.all(
+            np.isfinite(probs) & (probs >= 0) & (probs <= 1)
+        ):
+            raise ValueError("Invalid labels or misaligned probabilities")
+        labels = df.get(subgroup_col, pd.Series(None, index=df.index, dtype=object))
+        groups = {}
+        for label in labels.dropna().unique():
+            mask = labels.eq(label).fillna(False).to_numpy(dtype=bool)
+            outcomes, scores = y[mask], probs[mask]
+            tn, fp, fn, tp = confusion_matrix(outcomes, scores >= self.threshold, labels=[0, 1]).ravel()
+            groups[str(label)] = {
+                "n_samples": len(scores), "positives": int(tp + fn), "negatives": int(tn + fp),
+                "prevalence": float(outcomes.mean()), "small_group": len(scores) < 10,
+                "tpr": float(tp / (tp + fn)) if tp + fn else None,
+                "fpr": float(fp / (fp + tn)) if fp + tn else None,
+                "precision": float(tp / (tp + fp)) if tp + fp else None,
+                "auroc": float(roc_auc_score(outcomes, scores)) if len(np.unique(outcomes)) == 2 else None,
             }
-
-        # Equalized Odds Gap: max(abs(tpr_i - tpr_j)) + max(abs(fpr_i - fpr_j))
-        tpr_gap = float(np.max(tprs) - np.min(tprs)) if len(tprs) > 1 else 0.0
-        fpr_gap = float(np.max(fprs) - np.min(fprs)) if len(fprs) > 1 else 0.0
-        equalized_odds_gap = tpr_gap + fpr_gap
-
-        return {
-            "subgroup_col": subgroup_col,
-            "subgroups": subgroup_metrics,
-            "tpr_gap": tpr_gap,
-            "fpr_gap": fpr_gap,
-            "equalized_odds_gap": equalized_odds_gap,
-            "worst_subgroup_auroc": float(np.min(aurocs)) if len(aurocs) > 0 else 0.0
-        }
+        expected = {"sex_label": ["Male", "Female"], "age_subgroup": ["<60","60-69","70-79","80+"],
+                    "edu_subgroup": ["Low Educ (<6 yrs)", "High Educ (>=6 yrs)"]}
+        missing = sorted(set(expected.get(subgroup_col, [])) - groups.keys())
+        def gap(metric):
+            values = [g[metric] for g in groups.values()]
+            if missing or len(values) < 2 or None in values:
+                return None
+            return max(values) - min(values)
+        tpr_gap, fpr_gap = gap("tpr"), gap("fpr")
+        both_defined = tpr_gap is not None and fpr_gap is not None
+        return {"subgroup_col": subgroup_col, "threshold": self.threshold, "subgroups": groups,
+                "missing_labels": int(labels.isna().sum()), "absent_groups": missing,
+                "tpr_gap": tpr_gap, "fpr_gap": fpr_gap,
+                "equalized_odds_gap": tpr_gap + fpr_gap if both_defined else None,
+                "worst_subgroup_auroc": min(g["auroc"] for g in groups.values()) if both_defined else None}
 
 if __name__ == "__main__":
     from src.data.dataset_loader import MHASDatasetLoader
@@ -93,6 +75,6 @@ if __name__ == "__main__":
 
     sex_audit = auditor.evaluate_subgroup_fairness(splits["test"], test_probs, "sex_label")
     print("Sex Subgroup Fairness Audit:")
-    print(f"  Equalized Odds Gap: {sex_audit['equalized_odds_gap']:.4f} (TPR Gap: {sex_audit['tpr_gap']:.4f}, FPR Gap: {sex_audit['fpr_gap']:.4f})")
+    print(f"  Equalized Odds Gap: {sex_audit['equalized_odds_gap']!s} (TPR Gap: {sex_audit['tpr_gap']!s}, FPR Gap: {sex_audit['fpr_gap']!s})")
     for sg, vals in sex_audit["subgroups"].items():
-        print(f"  [{sg}] AUROC: {vals['auroc']:.4f} | TPR: {vals['tpr']:.4f} | FPR: {vals['fpr']:.4f}")
+        print(f"  [{sg}] AUROC: {vals['auroc']!s} | TPR: {vals['tpr']!s} | FPR: {vals['fpr']!s}")

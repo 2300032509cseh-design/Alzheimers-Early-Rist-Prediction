@@ -35,16 +35,24 @@ class ProbabilityCalibrator:
 
     @staticmethod
     def calculate_ece(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 10) -> float:
-        bin_boundaries = np.linspace(0, 1, n_bins + 1)
-        ece = 0.0
-        for i in range(n_bins):
-            bin_lower, bin_upper = bin_boundaries[i], bin_boundaries[i + 1]
-            in_bin = (y_prob > bin_lower) & (y_prob <= bin_upper)
-            prop_in_bin = np.mean(in_bin)
+        bins = calibration_bins(y_true, y_prob, n_bins)
+        return sum(b["count"] * abs(b["observed"] - b["predicted"]) for b in bins) / len(y_true)
 
-            if prop_in_bin > 0:
-                accuracy_in_bin = np.mean(y_true[in_bin])
-                avg_confidence_in_bin = np.mean(y_prob[in_bin])
-                ece += np.abs(accuracy_in_bin - avg_confidence_in_bin) * prop_in_bin
 
-        return float(ece)
+def calibration_bins(y_true, y_prob, n_bins=10):
+    """Nonempty reliability bins: [0, first edge], then (left, right]."""
+    y = np.asarray(y_true)
+    p = np.asarray(y_prob, dtype=float)
+    if y.ndim != 1 or p.shape != y.shape or not len(y):
+        raise ValueError("Expected equally sized, nonempty 1-D labels and probabilities")
+    if not np.isin(y, [0, 1]).all() or not np.isfinite(p).all() or ((p < 0) | (p > 1)).any():
+        raise ValueError("Expected binary labels and finite probabilities in [0, 1]")
+    if isinstance(n_bins, bool) or not isinstance(n_bins, (int, np.integer)) or n_bins < 1:
+        raise ValueError("n_bins must be a positive integer")
+    index = np.searchsorted(np.linspace(0, 1, n_bins + 1)[1:-1], p)
+    bins = []
+    for i in np.unique(index):
+        mask = index == i
+        bins.append({"count": int(mask.sum()), "predicted": float(p[mask].mean()),
+                     "observed": float(y[mask].mean())})
+    return bins

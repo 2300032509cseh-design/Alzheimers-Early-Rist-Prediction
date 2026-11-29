@@ -43,6 +43,11 @@ class MultimodalCalibratedModel:
         self.isotonic_calibrator = ProbabilityCalibrator(method="isotonic")
         self.is_calibrated = False
 
+    @classmethod
+    def from_config(cls):
+        from config.config import CFG
+        return cls(**{key: value for key, value in CFG["lgbm"].items() if key != "verbose"})
+
     def fit(self, train_df: pd.DataFrame, calib_df: pd.DataFrame, feature_cols: list, target_col: str = "dementia_risk"):
         self.feature_names = feature_cols
         X_train = train_df[feature_cols]

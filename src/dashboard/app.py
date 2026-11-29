@@ -1,1181 +1,847 @@
-﻿"""
-Multi-Doctor Dash Application with SQLite Authentication
-
-Run: python src/dashboard/app.py  ΓåÆ  http://127.0.0.1:8050/
-
-Architecture
-  dcc.Store(id="session") holds {doctor_id, username, full_name, hospital, specialty}
-  dcc.Location triggers login-vs-dashboard routing
-  All 7 tabs call RiskService; Tab 7 reads from SQLite
 """
-import sys, os, io, base64, json, time
+Alzheimer's Early Risk Prediction Dashboard
+============================================
+Run:  python src/dashboard/app.py  →  http://127.0.0.1:8050/
+
+Five tabs:
+  1. Patient Calculator  — risk prediction + XAI panel (Waterfall / Top-5 / Protective / Imputed)
+  2. Calibration Inspector
+  3. Fairness Auditor
+  4. Negative Tests
+  5. Population Analytics
+"""
+import sys, os, io, base64, json, warnings
+warnings.filterwarnings("ignore", category=FutureWarning)
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
 import dash
-from dash import dcc, html, Input, Output, State, callback, dash_table, ctx, no_update
+from dash import dcc, html, Input, Output, State, callback, no_update, ctx
 import plotly.graph_objects as go
 import pandas as pd
 import numpy as np
 
 from src.models.baseline_single_modality import SingleModalityBaseline
 from src.models.risk_service import RiskService, risk_band_color
-from src.models.calibration_layer import ProbabilityCalibrator
+from src.evaluation.evaluate_all import REPORT_PATH
 from src.evaluation.fairness_audit import SubgroupFairnessAuditor
 from src.evaluation.negative_tests import MandatoryNegativeTestCampaign
-from src.auth.db import (
-    validate_login, get_doctor, save_assessment,
-    get_doctor_assessments, delete_assessment,
-    update_notes, get_all_stats, get_audit_log,
-    create_account,
-)
+from src.models.explainability import ClinicianSHAPExplainer, FEATURE_CLINICAL_LABELS
 from config.config import CFG
 
-# ΓöÇΓöÇ Bootstrap RiskService once ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
-print("Initialising RiskService ΓÇª")
-svc = RiskService()
+# ── Bootstrap once ───────────────────────────────────────────────────────────
+print("Initialising RiskService …")
+REVIEW_MODE = "--review" in sys.argv
+if REVIEW_MODE:
+    from src.dashboard.review_demo import SyntheticReviewLoader
+    svc = RiskService(loader=SyntheticReviewLoader())
+else:
+    svc = RiskService()
 splits    = svc.splits
 test_df   = svc.test_df
 train_df  = svc.train_df
 all_feats = svc.all_feats
-baseline = SingleModalityBaseline()
-baseline.fit(train_df, [f for f in splits["feature_domains"]["cognitive"] if f in all_feats])
+
+cog_feats = [f for f in splits["feature_domains"]["cognitive"] if f in all_feats]
+baseline  = SingleModalityBaseline()
+baseline.fit(train_df, cog_feats)
+
 auditor   = SubgroupFairnessAuditor()
 neg_camp  = MandatoryNegativeTestCampaign(svc.model, svc.loader)
 neg_camp._svc_cache = svc
 
-print("Pre-computing negative tests ΓÇª")
-cached_neg = neg_camp.run_all_negative_tests(test_df)
+print("Pre-computing negative tests …")
+cached_neg = {} if REVIEW_MODE else neg_camp.run_all_negative_tests(test_df)
+
+def evaluation_report():
+    try:
+        with REPORT_PATH.open(encoding="utf-8") as f:
+            r = json.load(f)
+        return r if isinstance(r, dict) and r.get("schema_version") == 2 else {}
+    except (OSError, ValueError):
+        return {}
+
+def metric_text(v):
+    return f"{v:.4f}" if isinstance(v, (float, int)) and np.isfinite(v) else "N/A"
 
 def _load_ablation(path):
-    if os.path.exists(path):
+    try:
         with open(path) as f:
             return json.load(f)
-    return {}
+    except Exception:
+        return {}
 
 cached_ablation_orig = _load_ablation("results/ablation_report.json")
 cached_ablation_exp  = _load_ablation("results/ablation_expanded_report.json")
 
-# ΓöÇΓöÇ Design tokens ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
-BG      = "#f1f5f9"
-CARD    = "#ffffff"
-DARK    = "#0f172a"
-MUTED   = "#64748b"
+# ── Design tokens (light mode) ───────────────────────────────────────────────
+BG_BASE    = "#f0f4f8"
+BG_SURFACE = "#ffffff"
+BG_CARD    = "#ffffff"
+BG_ELEVATED= "#f8fafc"
+
+BORDER_SUBTLE  = "#e2e8f0"
+BORDER_DEFAULT = "#cbd5e1"
+
 INDIGO  = "#6366f1"
-PURPLE  = "#a78bfa"
-MINT    = "#10b981"
-AMBER   = "#f59e0b"
-ROSE    = "#ef4444"
-SKY     = "#0284c7"
-SLATE   = "#334155"
+TEAL    = "#0d9488"
+BLUE    = "#3b82f6"
+GREEN   = "#16a34a"
+AMBER   = "#d97706"
+ROSE    = "#e11d48"
+VIOLET  = "#8b5cf6"
+CYAN    = "#0891b2"
 
-TAB_STYLE = {"padding":"12px 16px","color":MUTED,"backgroundColor":CARD,"fontWeight":"600","fontSize":"13px"}
-TAB_SEL   = {"padding":"12px 16px","color":"#3730a3","backgroundColor":"#e0e7ff","fontWeight":"700","fontSize":"13px"}
+TEXT_PRIMARY   = "#0f172a"
+TEXT_SECONDARY = "#334155"
+TEXT_MUTED     = "#64748b"
 
+PLOT_LAYOUT = dict(
+    paper_bgcolor="rgba(0,0,0,0)",
+    plot_bgcolor="rgba(0,0,0,0)",
+    font=dict(color=TEXT_SECONDARY, family="Inter, system-ui, sans-serif", size=12),
+    margin=dict(l=12, r=12, t=36, b=36),
+    legend=dict(
+        bgcolor="rgba(255,255,255,0.95)",
+        bordercolor=BORDER_DEFAULT,
+        borderwidth=1,
+        font=dict(color=TEXT_SECONDARY, size=11),
+    ),
+)
+
+TAB_STYLE = {
+    "padding": "12px 20px",
+    "color": TEXT_MUTED,
+    "backgroundColor": BG_CARD,
+    "fontWeight": "600",
+    "fontSize": "13px",
+    "borderBottom": f"2px solid {BORDER_SUBTLE}",
+}
+TAB_SEL = {
+    "padding": "12px 20px",
+    "color": INDIGO,
+    "backgroundColor": BG_CARD,
+    "fontWeight": "700",
+    "fontSize": "13px",
+    "borderBottom": f"2px solid {INDIGO}",
+}
 CARD_STYLE = {
-    "backgroundColor":CARD,"borderRadius":"14px","padding":"22px 26px",
-    "boxShadow":"0 4px 20px -2px rgba(148,163,184,0.12)","border":"1px solid #e2e8f0",
+    "backgroundColor": BG_CARD,
+    "borderRadius": "12px",
+    "padding": "20px 24px",
+    "boxShadow": "0 2px 12px rgba(148,163,184,0.10)",
+    "border": f"1px solid {BORDER_SUBTLE}",
 }
 
 def card(children, style_override=None):
-    return html.Div(children, style={**CARD_STYLE,**(style_override or {})})
+    return html.Div(children, style={**CARD_STYLE, **(style_override or {})})
 
-def badge(text, bg, color):
+def badge(text, bg, color="#fff"):
     return html.Span(text, style={
-        "backgroundColor":bg,"color":color,
-        "padding":"4px 12px","borderRadius":"20px","fontSize":"12px","fontWeight":"700"
+        "backgroundColor": bg, "color": color,
+        "padding": "3px 10px", "borderRadius": "20px",
+        "fontSize": "11px", "fontWeight": "700",
     })
 
-def _kpi_chip(text, color):
-    return html.Div(text, style={
-        "backgroundColor":color+"22","color":color,
-        "padding":"8px 16px","borderRadius":"8px","fontWeight":"700","fontSize":"13px"
+def section_title(text, icon=""):
+    return html.H3(f"{icon} {text}".strip(), style={
+        "margin": "0 0 14px", "fontSize": "14px",
+        "fontWeight": "700", "color": TEXT_PRIMARY,
+        "letterSpacing": "0.3px",
     })
 
-# Sample patients for Tab-1 dropdown
-N_PAT = CFG["dashboard"]["n_sample_patients"]
+# ── Patient dropdown ──────────────────────────────────────────────────────────
+N_PAT    = CFG["dashboard"]["n_sample_patients"]
 pat_opts = []
 for i in range(min(N_PAT, len(test_df))):
-    r = test_df.iloc[i]
-    age  = int(r["edad"])  if pd.notnull(r.get("edad"))   else 65
+    r    = test_df.iloc[i]
+    age  = int(r["edad"]) if pd.notnull(r.get("edad")) else 65
     rec2 = float(r["recuerdo2"]) if pd.notnull(r.get("recuerdo2")) else 4.0
-    pat_opts.append({"label":f"Patient #{i+1} ΓÇö Age {age} | Recall {rec2:.1f}/8","value":i})
+    if REVIEW_MODE:
+        label = "Synthetic case A" if i == 0 else "Synthetic case B (invalid visual scan)"
+        pat_opts.append({"label": label, "value": i})
+        continue
+    pat_opts.append({"label": f"Patient #{i+1} — Age {age} | Recall {rec2:.1f}/8", "value": i})
 
-BATCH_TEMPLATE_COLS = ["patient_id"] + all_feats
+SLIDER_FEATURES = [
+    ("recuerdo2",   "Delayed Recall (0–8)",      0, 8,  0.5, 4.0),
+    ("recuerdo1",   "Immediate Learning (0–8)",   0, 8,  0.5, 4.0),
+    ("orientacion", "Orientation (0–3)",          0, 3,  1,   2.0),
+    ("serial7",     "Serial-7 Score (0–5)",       0, 5,  1,   3.0),
+    ("educacion",   "Education (years)",          0, 20, 1,   8.0),
+    ("n_sint_depr", "Depressive Symptoms (0–9)",  0, 9,  1,   2.0),
+]
 
-# ΓöÇΓöÇ App ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
+# ── App ──────────────────────────────────────────────────────────────────────
 assets_dir = os.path.join(os.path.dirname(__file__), "assets")
 app = dash.Dash(
     __name__, assets_folder=assets_dir,
     suppress_callback_exceptions=True,
-    title="Dementia Risk DSS | NIA PREPARE"
+    title="Alzheimer's Risk DSS",
 )
 
-app.layout = html.Div(style={"backgroundColor":BG,"minHeight":"100vh",
-                              "fontFamily":"'Plus Jakarta Sans','Segoe UI',sans-serif"}, children=[
-    dcc.Location(id="url", refresh=False),
-    dcc.Store(id="session", storage_type="session"),   # persists on page refresh
-    dcc.Store(id="batch-store"),
-    dcc.Store(id="last-prediction"),                   # for Save Assessment
-    html.Div(id="page-content"),
-])
-
-
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-# LOGIN PAGE
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-def login_layout():
-    return html.Div(style={
-        "minHeight":"100vh","display":"flex","alignItems":"center","justifyContent":"center",
-        "background":"linear-gradient(135deg, #1e1b4b 0%, #312e81 50%, #4c1d95 100%)",
-    }, children=[
-        html.Div(style={
-            "width":"420px","backgroundColor":CARD,"borderRadius":"20px",
-            "padding":"44px 40px","boxShadow":"0 25px 60px rgba(0,0,0,0.4)",
-        }, children=[
-            # Logo / title
-            html.Div(style={"textAlign":"center","marginBottom":"32px"}, children=[
-                html.Div("≡ƒºá", style={"fontSize":"48px","marginBottom":"8px"}),
-                html.H2("Dementia Risk DSS",
-                        style={"margin":"0 0 4px","fontSize":"22px","fontWeight":"900","color":INDIGO}),
-                html.P("Clinician Decision Support System",
-                       style={"margin":0,"fontSize":"13px","color":MUTED}),
-            ]),
-
-            html.Div("Username", style={"fontSize":"12px","fontWeight":"700","color":SLATE,"marginBottom":"6px"}),
-            dcc.Input(id="login-user", type="text", placeholder="e.g. dr_sharma",
-                      debounce=False, n_submit=0,
-                      style={"width":"100%","padding":"11px 14px","border":"1.5px solid #e2e8f0",
-                             "borderRadius":"9px","fontSize":"14px","boxSizing":"border-box",
-                             "outline":"none","marginBottom":"16px"}),
-
-            html.Div("Password", style={"fontSize":"12px","fontWeight":"700","color":SLATE,"marginBottom":"6px"}),
-            dcc.Input(id="login-pass", type="password", placeholder="password",
-                      debounce=False, n_submit=0,
-                      style={"width":"100%","padding":"11px 14px","border":"1.5px solid #e2e8f0",
-                             "borderRadius":"9px","fontSize":"14px","boxSizing":"border-box",
-                             "outline":"none","marginBottom":"22px"}),
-
-            html.Button("Sign In ΓåÆ", id="login-btn", n_clicks=0, style={
-                "width":"100%","padding":"13px","backgroundColor":INDIGO,"color":"#fff",
-                "border":"none","borderRadius":"10px","fontSize":"15px","fontWeight":"800",
-                "cursor":"pointer","letterSpacing":"0.5px",
-            }),
-
-            html.Div(id="login-error", style={"marginTop":"14px","textAlign":"center",
-                                               "color":ROSE,"fontSize":"13px","fontWeight":"600"}),
-
-            html.Div(
-    style={
-        "textAlign": "center",
-        "marginTop": "24px",
-        "padding": "15px",
-        "backgroundColor": "#eef2ff",
-        "borderRadius": "10px",
-    },
+# ── Layout ───────────────────────────────────────────────────────────────────
+app.layout = html.Div(
+    style={"backgroundColor": BG_BASE, "minHeight": "100vh",
+           "fontFamily": "Inter, system-ui, sans-serif"},
     children=[
+        # Header
         html.Div(
-            "New clinician?",
-            style={"fontSize": "13px", "color": SLATE, "marginBottom": "6px"}
-        ),
-        dcc.Link(
-            "CREATE YOUR ACCOUNT ΓåÆ",
-            href="/register",
-            id="register-link",
             style={
-                "color": "#4f46e5",
-                "fontWeight": "900",
-                "textDecoration": "underline",
-                "fontSize": "15px",
-            }
-        ),
-    ]
-),
-        ])
-    ])
-
-
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-# REGISTER PAGE
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-def register_layout():
-    return html.Div(style={
-        "minHeight":"100vh","display":"flex","alignItems":"center","justifyContent":"center",
-        "background":"linear-gradient(135deg, #1e1b4b 0%, #312e81 50%, #4c1d95 100%)",
-    }, children=[
-        html.Div(style={
-            "width":"460px","backgroundColor":CARD,"borderRadius":"20px",
-            "padding":"44px 40px","boxShadow":"0 25px 60px rgba(0,0,0,0.4)",
-        }, children=[
-            # Logo / title
-            html.Div(style={"textAlign":"center","marginBottom":"32px"}, children=[
-                html.Div("≡ƒºá", style={"fontSize":"48px","marginBottom":"8px"}),
-                html.H2("Create Account",
-                        style={"margin":"0 0 4px","fontSize":"22px","fontWeight":"900","color":INDIGO}),
-                html.P("Join the Dementia Risk DSS",
-                       style={"margin":0,"fontSize":"13px","color":MUTED}),
-            ]),
-
-            html.Div("Full Name", style={"fontSize":"12px","fontWeight":"700","color":SLATE,"marginBottom":"6px"}),
-            dcc.Input(id="reg-name", type="text", placeholder="e.g. Dr. Sarah Wilson",
-                      debounce=False, n_submit=0,
-                      style={"width":"100%","padding":"11px 14px","border":"1.5px solid #e2e8f0",
-                             "borderRadius":"9px","fontSize":"14px","boxSizing":"border-box",
-                             "outline":"none","marginBottom":"16px"}),
-
-            html.Div("Username", style={"fontSize":"12px","fontWeight":"700","color":SLATE,"marginBottom":"6px"}),
-            dcc.Input(id="reg-user", type="text", placeholder="e.g. dr_wilson",
-                      debounce=False, n_submit=0,
-                      style={"width":"100%","padding":"11px 14px","border":"1.5px solid #e2e8f0",
-                             "borderRadius":"9px","fontSize":"14px","boxSizing":"border-box",
-                             "outline":"none","marginBottom":"16px"}),
-
-            html.Div("Password", style={"fontSize":"12px","fontWeight":"700","color":SLATE,"marginBottom":"6px"}),
-            dcc.Input(id="reg-pass", type="password", placeholder="Create a password",
-                      debounce=False, n_submit=0,
-                      style={"width":"100%","padding":"11px 14px","border":"1.5px solid #e2e8f0",
-                             "borderRadius":"9px","fontSize":"14px","boxSizing":"border-box",
-                             "outline":"none","marginBottom":"16px"}),
-
-            html.Div("Hospital / Clinic", style={"fontSize":"12px","fontWeight":"700","color":SLATE,"marginBottom":"6px"}),
-            dcc.Input(id="reg-hospital", type="text", placeholder="e.g. City General Hospital",
-                      debounce=False, n_submit=0,
-                      style={"width":"100%","padding":"11px 14px","border":"1.5px solid #e2e8f0",
-                             "borderRadius":"9px","fontSize":"14px","boxSizing":"border-box",
-                             "outline":"none","marginBottom":"16px"}),
-
-            html.Div("Specialty", style={"fontSize":"12px","fontWeight":"700","color":SLATE,"marginBottom":"6px"}),
-            dcc.Input(id="reg-specialty", type="text", placeholder="e.g. Neurology",
-                      debounce=False, n_submit=0,
-                      style={"width":"100%","padding":"11px 14px","border":"1.5px solid #e2e8f0",
-                             "borderRadius":"9px","fontSize":"14px","boxSizing":"border-box",
-                             "outline":"none","marginBottom":"22px"}),
-
-            html.Button("Create Account ΓåÆ", id="register-btn", n_clicks=0, style={
-                "width":"100%","padding":"13px","backgroundColor":MINT,"color":"#fff",
-                "border":"none","borderRadius":"10px","fontSize":"15px","fontWeight":"800",
-                "cursor":"pointer","letterSpacing":"0.5px",
-            }),
-
-            html.Div(id="register-error", style={"marginTop":"14px","textAlign":"center",
-                                                   "color":ROSE,"fontSize":"13px","fontWeight":"600"}),
-
-            html.Hr(style={"borderColor":"#e2e8f0","margin":"24px 0"}),
-            html.Div(style={"textAlign":"center","marginTop":"8px"}, children=[
-                html.Span("Already have an account?  ", style={"fontSize":"13px","color":MUTED}),
-                dcc.Link("Sign in ΓåÆ", href="/login", id="login-link", style={
-                    "color":INDIGO,"fontWeight":"700","textDecoration":"none","fontSize":"13px"
-                }),
-            ]),
-        ])
-    ])
-
-
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-# MAIN DASHBOARD LAYOUT
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-def dashboard_layout(doctor: dict):
-    is_admin = doctor["username"] == "admin"
-    return html.Div(style={"padding":"22px"}, children=[
-
-        # ΓöÇΓöÇ Personalized header ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
-        html.Div(style={**CARD_STYLE,"marginBottom":"22px",
-                        "display":"flex","justifyContent":"space-between","alignItems":"center"},
-                 children=[
-            html.Div([
-                html.Div(style={"display":"flex","alignItems":"center","gap":"12px"}, children=[
-                    html.Div("≡ƒºá", style={"fontSize":"28px"}),
+                "backgroundColor": BG_CARD,
+                "borderBottom": f"1px solid {BORDER_SUBTLE}",
+                "padding": "0 32px",
+                "display": "flex", "alignItems": "center", "justifyContent": "space-between",
+                "height": "64px",
+                "boxShadow": "0 1px 4px rgba(0,0,0,0.06)",
+            },
+            children=[
+                html.Div(style={"display": "flex", "alignItems": "center", "gap": "12px"}, children=[
+                    html.Span("🧠", style={"fontSize": "26px"}),
                     html.Div([
-                        html.H1("Dementia Early-Risk DSS",
-                                style={"margin":"0 0 2px","fontSize":"18px","fontWeight":"800","color":INDIGO}),
-                        html.P(f"NIA PREPARE / MHAS  ┬╖  Risk estimate only ΓÇö NOT a diagnosis",
-                               style={"margin":0,"fontSize":"11px","color":MUTED}),
-                    ])
+                        html.Span("Alzheimer's Risk", style={
+                            "fontSize": "17px", "fontWeight": "800",
+                            "color": TEXT_PRIMARY, "letterSpacing": "-0.3px",
+                        }),
+                        html.Span(" · Same-record proxy explorer", style={
+                            "fontSize": "13px", "color": TEXT_MUTED, "fontWeight": "400",
+                        }),
+                    ]),
                 ]),
-            ]),
-            html.Div(style={"display":"flex","alignItems":"center","gap":"14px"}, children=[
-                html.Div(style={"textAlign":"right"}, children=[
-                    html.Div(f"≡ƒæñ {doctor['full_name']}",
-                             style={"fontWeight":"800","fontSize":"14px","color":SLATE}),
-                    html.Div(f"{doctor['specialty']}  ┬╖  {doctor['hospital']}",
-                             style={"fontSize":"11px","color":MUTED}),
+                html.Div(style={"display": "flex", "gap": "8px"}, children=[
+                    badge("Synthetic inputs and model | Research demo" if REVIEW_MODE else "Same-record proxy | Research only", INDIGO + "18", INDIGO),
+                    badge("v2.0", TEAL + "18", TEAL),
                 ]),
-                html.Div(style={"display":"flex","gap":"8px","flexDirection":"column"}, children=[
-                    badge("AUROC 0.9778", "#e0e7ff", "#3730a3"),
-                    badge("ECE 0.0013 Γ£ô", "#d1fae5", "#065f46"),
-                ]),
-                html.Button("Logout", id="logout-btn", n_clicks=0, style={
-                    "padding":"8px 16px","backgroundColor":"#fee2e2","color":ROSE,
-                    "border":"1px solid #fca5a5","borderRadius":"8px",
-                    "fontWeight":"700","fontSize":"12px","cursor":"pointer"
-                }),
-            ]),
-        ]),
-
-        dcc.Tabs(id="main-tabs", value="tab-calc",
-                 colors={"border":"#e2e8f0","primary":INDIGO,"background":CARD},
-                 children=[
-            dcc.Tab(label="Population Analytics", value="tab-population", style=TAB_STYLE, selected_style=TAB_SEL),
-            dcc.Tab(label="≡ƒ⌐║ Calculator",        value="tab-calc",     style=TAB_STYLE, selected_style=TAB_SEL),
-            dcc.Tab(label="≡ƒæÑ Cohort Screening",   value="tab-cohort",   style=TAB_STYLE, selected_style=TAB_SEL),
-            dcc.Tab(label="≡ƒôë Calibration",        value="tab-calib",    style=TAB_STYLE, selected_style=TAB_SEL),
-            dcc.Tab(label="ΓÜû∩╕Å Fairness",           value="tab-fair",     style=TAB_STYLE, selected_style=TAB_SEL),
-            dcc.Tab(label="≡ƒ¢í∩╕Å Negative Tests",     value="tab-nt",       style=TAB_STYLE, selected_style=TAB_SEL),
-            dcc.Tab(label="≡ƒº¼ Ablation",           value="tab-ablation", style=TAB_STYLE, selected_style=TAB_SEL),
-            dcc.Tab(label="≡ƒôï My Patients",        value="tab-mypts",    style=TAB_STYLE, selected_style=TAB_SEL),
-        ] + ([dcc.Tab(label="≡ƒöæ Admin", value="tab-admin", style=TAB_STYLE, selected_style=TAB_SEL)]
-             if is_admin else [])),
-
-        html.Div(id="tab-content", style={"marginTop":"22px"}),
-    ])
-
-
-# ΓöÇΓöÇ Routing: login Γåö register Γåö dashboard ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
-@callback(Output("page-content","children"),
-          [Input("session","data"), Input("url","pathname")])
-def route(session, pathname):
-    print("ROUTE CHECK:", repr(pathname))
-    if session and session.get("doctor_id"):
-        doc = get_doctor(session["doctor_id"])
-        if doc:
-            return dashboard_layout(doc)
-    # Not logged in: show login or register based on URL
-    if pathname and pathname == "/register":
-        return register_layout()
-    return login_layout()
-
-
-# ΓöÇΓöÇ Login callback ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
-@callback(
-    [Output("session","data"), Output("login-error","children")],
-    [Input("login-btn","n_clicks"),
-     Input("login-user","n_submit"),
-     Input("login-pass","n_submit")],
-    [State("login-user","value"), State("login-pass","value")],
-    prevent_initial_call=True,
-)
-def do_login(n_clicks, ns_user, ns_pass, username, password):
-    if not username or not password:
-        return no_update, "Please enter both username and password."
-    doc = validate_login(username, password)
-    if doc:
-        session_data = {
-            "doctor_id": doc["id"],
-            "username":  doc["username"],
-            "full_name": doc["full_name"],
-            "hospital":  doc["hospital"],
-            "specialty": doc["specialty"],
-        }
-        return session_data, ""
-    return no_update, "Γ¥î Invalid username or password."
-
-
-# ΓöÇΓöÇ Register callback ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
-@callback(
-    [Output("session","data", allow_duplicate=True), Output("register-error","children")],
-    Input("register-btn","n_clicks"),
-    [State("reg-name","value"), State("reg-user","value"), State("reg-pass","value"),
-     State("reg-hospital","value"), State("reg-specialty","value")],
-    prevent_initial_call=True,
-)
-def do_register(n, full_name, username, password, hospital, specialty):
-    if not n:
-        return no_update, ""
-    if not full_name or not username or not password:
-        return no_update, "Please fill in name, username, and password."
-    result = create_account(
-        username=username, password=password, full_name=full_name,
-        hospital=hospital or "General Hospital",
-        specialty=specialty or "Neurology",
-    )
-    if result["success"]:
-        doc = result["doctor"]
-        session_data = {
-            "doctor_id": doc["id"],
-            "username":  doc["username"],
-            "full_name": doc["full_name"],
-            "hospital":  doc["hospital"],
-            "specialty": doc["specialty"],
-        }
-        return session_data, ""
-    return no_update, f"Γ¥î {result['error']}"
-
-
-# ΓöÇΓöÇ Logout ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
-@callback(
-    Output("session","data", allow_duplicate=True),
-    Input("logout-btn","n_clicks"),
-    prevent_initial_call=True,
-)
-def do_logout(n):
-    if n:
-        return {}
-    return no_update
-
-
-# ΓöÇΓöÇ Tab router ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
-@callback(Output("tab-content","children"),
-          [Input("main-tabs","value"), Input("session","data")])
-def route_tab(tab, session):
-    if not session or not session.get("doctor_id"):
-        return []
-    doctor_id = session["doctor_id"]
-    if tab == "tab-population": return render_population_analytics()
-    if tab == "tab-calc":     return _layout_calculator()
-    if tab == "tab-cohort":   return _layout_cohort()
-    if tab == "tab-calib":    return _layout_calibration()
-    if tab == "tab-fair":     return _layout_fairness()
-    if tab == "tab-nt":       return _layout_neg_tests()
-    if tab == "tab-ablation": return _layout_ablation()
-    if tab == "tab-mypts":    return _layout_my_patients(doctor_id)
-    if tab == "tab-admin":    return _layout_admin()
-    return []
-
-
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-# TAB 1 ΓÇö CLINICIAN CALCULATOR  (with Save Assessment button)
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-def _slider(sid, label, mn, mx, step, val, vid):
-    return [
-        html.Div(style={"display":"flex","justifyContent":"space-between","marginTop":"10px"}, children=[
-            html.Label(label, style={"fontSize":"12px","color":DARK,"fontWeight":"600"}),
-            html.Span(id=vid, style={"backgroundColor":"#e0e7ff","color":"#3730a3",
-                                      "padding":"2px 8px","borderRadius":"5px",
-                                      "fontSize":"11px","fontWeight":"700"}),
-        ]),
-        dcc.Slider(id=sid, min=mn, max=mx, step=step, value=val,
-                   marks={mn:str(mn), mx:str(mx)}, tooltip={"always_visible":False}),
-    ]
-
-
-def _layout_calculator():
-    return html.Div(style={"display":"grid","gridTemplateColumns":"340px 1fr","gap":"22px"}, children=[
-        # ΓöÇΓöÇ Left: controls
-        card([
-            html.H3("Patient Parameters", style={"marginTop":0,"color":INDIGO,"fontWeight":"700","fontSize":"15px"}),
-            html.Label("Sample Patient:", style={"fontSize":"12px","fontWeight":"700","color":DARK}),
-            dcc.Dropdown(id="pat-drop", options=pat_opts, value=0, clearable=False,
-                         style={"fontSize":"13px","marginBottom":"12px"}),
-            html.Hr(style={"borderColor":"#e2e8f0","margin":"12px 0"}),
-
-            html.Div("≡ƒºá COGNITIVE", style={"fontSize":"11px","fontWeight":"800","color":MINT,
-                                             "letterSpacing":"1px","marginBottom":"8px"}),
-            *_slider("sl-rec1","Immediate Recall (0-8)",0,8,0.5,4.0,"val-rec1"),
-            *_slider("sl-rec2","Delayed Recall (0-8)",0,8,0.5,3.0,"val-rec2"),
-            *_slider("sl-vscan","Visual Scan (0-60)",0,60,5,25.0,"val-vscan"),
-            *_slider("sl-orient","Orientation (0-3)",0,3,1,2.0,"val-orient"),
-            *_slider("sl-ser7","Serial-7 (0-5)",0,5,1,3.0,"val-ser7"),
-
-            html.Div("≡ƒæñ DEMOGRAPHIC", style={"fontSize":"11px","fontWeight":"800","color":INDIGO,
-                                               "letterSpacing":"1px","margin":"12px 0 8px"}),
-            *_slider("sl-age","Age (years)",50,95,1,72.0,"val-age"),
-            *_slider("sl-educ","Education (yrs)",0,20,1,6.0,"val-educ"),
-            html.Div(style={"display":"grid","gridTemplateColumns":"1fr 1fr","gap":"8px","marginTop":"4px"}, children=[
-                dcc.Checklist(id="chk-sex",   options=[{"label":" Male","value":1}],  value=[1], style={"fontSize":"13px"}),
-                dcc.Checklist(id="chk-urban", options=[{"label":" Urban","value":1}], value=[1], style={"fontSize":"13px"}),
-            ]),
-
-            html.Div("≡ƒÅÑ CLINICAL", style={"fontSize":"11px","fontWeight":"800","color":ROSE,
-                                            "letterSpacing":"1px","margin":"12px 0 8px"}),
-            *_slider("sl-depr","Depression (CES-D 0-9)",0,9,1,2.0,"val-depr"),
-            *_slider("sl-adl","ADL Limitations (0-5)",0,5,1,0.0,"val-adl"),
-            html.Div(style={"display":"grid","gridTemplateColumns":"1fr 1fr","gap":"8px","marginTop":"4px"}, children=[
-                dcc.Checklist(id="chk-htn",    options=[{"label":" Hypertension","value":1}], value=[0], style={"fontSize":"13px"}),
-                dcc.Checklist(id="chk-diab",   options=[{"label":" Diabetes","value":1}],     value=[0], style={"fontSize":"13px"}),
-                dcc.Checklist(id="chk-stroke", options=[{"label":" Stroke Hx","value":1}],    value=[0], style={"fontSize":"13px"}),
-                dcc.Checklist(id="chk-heart",  options=[{"label":" Heart Dis.","value":1}],   value=[0], style={"fontSize":"13px"}),
-            ]),
-
-            html.Div("≡ƒÅâ BEHAVIORAL", style={"fontSize":"11px","fontWeight":"800","color":AMBER,
-                                              "letterSpacing":"1px","margin":"12px 0 8px"}),
-            html.Div(style={"display":"grid","gridTemplateColumns":"1fr 1fr","gap":"8px"}, children=[
-                dcc.Checklist(id="chk-exer",   options=[{"label":" Exercise 3├ù/wk","value":1}], value=[0], style={"fontSize":"13px"}),
-                dcc.Checklist(id="chk-puzz",   options=[{"label":" Puzzles","value":1}],         value=[1], style={"fontSize":"13px"}),
-                dcc.Checklist(id="chk-social", options=[{"label":" Social club","value":1}],     value=[0], style={"fontSize":"13px"}),
-                dcc.Checklist(id="chk-tech",   options=[{"label":" Tech use","value":1}],        value=[1], style={"fontSize":"13px"}),
-            ]),
-
-            dcc.Checklist(id="chk-techview",
-                          options=[{"label":" Show technical SHAP waterfall","value":"show"}],
-                          value=[], style={"marginTop":"16px","fontSize":"13px","color":MUTED}),
-        ]),
-
-        # ΓöÇΓöÇ Right: output + save
-        html.Div([
-            html.Div(id="risk-card", style={**CARD_STYLE,"marginBottom":"18px"}),
-            card([
-                html.Div(style={"display":"flex","justifyContent":"space-between",
-                                "alignItems":"center","marginBottom":"12px"}, children=[
-                    html.H3("Clinical Explanation", style={"margin":0,"color":INDIGO,"fontWeight":"700","fontSize":"15px"}),
-                    html.Span(id="latency-badge", style={"backgroundColor":"#f1f5f9","color":MUTED,
-                                                          "padding":"3px 10px","borderRadius":"6px",
-                                                          "fontSize":"11px","fontWeight":"700"}),
-                ]),
-                html.Div(id="narrative-sentences"),
-                html.Div(id="narrative-summary", style={"marginTop":"14px","padding":"12px",
-                          "backgroundColor":"#f8fafc","borderRadius":"8px",
-                          "fontSize":"13px","color":MUTED,"lineHeight":"1.6"}),
-                html.Div(id="shap-technical", style={"marginTop":"14px"}),
-
-                html.Hr(style={"borderColor":"#e2e8f0","margin":"18px 0"}),
-                html.Div("Save to My Patients:", style={"fontSize":"12px","fontWeight":"700","color":SLATE,"marginBottom":"8px"}),
-                html.Div(style={"display":"flex","gap":"10px","alignItems":"center"}, children=[
-                    dcc.Input(id="save-label", type="text", placeholder="Patient label (e.g. Mrs. K, age 74)",
-                              style={"flex":"1","padding":"9px 12px","border":"1.5px solid #e2e8f0",
-                                     "borderRadius":"8px","fontSize":"13px","boxSizing":"border-box"}),
-                    html.Button("≡ƒÆ╛ Save", id="save-btn", n_clicks=0, style={
-                        "padding":"9px 20px","backgroundColor":INDIGO,"color":"#fff",
-                        "border":"none","borderRadius":"8px","fontWeight":"700",
-                        "fontSize":"13px","cursor":"pointer","whiteSpace":"nowrap",
-                    }),
-                ]),
-                html.Div(id="save-status", style={"marginTop":"8px","fontSize":"12px","color":MINT,"fontWeight":"700"}),
-            ]),
-        ]),
-    ])
-
-
-# Populate sliders from sample dropdown
-@callback(
-    [Output("sl-rec1","value"),Output("sl-rec2","value"),Output("sl-vscan","value"),
-     Output("sl-orient","value"),Output("sl-ser7","value"),Output("sl-age","value"),
-     Output("sl-educ","value"),Output("chk-sex","value"),Output("chk-urban","value"),
-     Output("chk-htn","value"),Output("chk-diab","value"),Output("chk-stroke","value"),
-     Output("chk-heart","value"),Output("chk-exer","value"),Output("chk-puzz","value"),
-     Output("chk-social","value"),Output("chk-tech","value")],
-    Input("pat-drop","value"),
-)
-def populate_sliders(idx):
-    if idx is None: idx=0
-    r = test_df.iloc[idx]
-    def g(col,dflt): return float(r[col]) if col in r and pd.notnull(r[col]) else dflt
-    def b(col): return [1] if g(col,0)==1 else []
-    return (g("recuerdo1",2),g("recuerdo2",3),g("visualscan",25),g("orientacion",2),g("serial7",3),
-            g("edad",72),g("educacion",6),b("sexo"),b("urbano"),b("hipertension"),b("diabetes"),
-            b("embolia"),b("infarto"),b("ejer_3_por_sem"),b("cruci_rompe"),b("asiste_club"),b("comu_telef_comp"))
-
-
-# Badge display updates
-@callback(
-    [Output("val-rec1","children"),Output("val-rec2","children"),Output("val-vscan","children"),
-     Output("val-orient","children"),Output("val-ser7","children"),
-     Output("val-age","children"),Output("val-educ","children"),
-     Output("val-depr","children"),Output("val-adl","children")],
-    [Input("sl-rec1","value"),Input("sl-rec2","value"),Input("sl-vscan","value"),
-     Input("sl-orient","value"),Input("sl-ser7","value"),
-     Input("sl-age","value"),Input("sl-educ","value"),Input("sl-depr","value"),Input("sl-adl","value")]
-)
-def update_badges(r1,r2,vs,ori,s7,age,edu,dep,adl):
-    return f"{r1:.1f}/8",f"{r2:.1f}/8",f"{vs:.0f}/60",f"{ori:.0f}/3",f"{s7:.0f}/5",\
-           f"{age:.0f} yrs",f"{edu:.0f} yrs",f"{dep:.0f}/9",f"{adl:.0f}/5"
-
-
-# Main prediction callback
-@callback(
-    [Output("risk-card","children"),Output("narrative-sentences","children"),
-     Output("narrative-summary","children"),Output("latency-badge","children"),
-     Output("shap-technical","children"),Output("last-prediction","data")],
-    [Input("sl-rec1","value"),Input("sl-rec2","value"),Input("sl-vscan","value"),
-     Input("sl-orient","value"),Input("sl-ser7","value"),Input("sl-age","value"),
-     Input("sl-educ","value"),Input("sl-depr","value"),Input("sl-adl","value"),
-     Input("chk-sex","value"),Input("chk-urban","value"),
-     Input("chk-htn","value"),Input("chk-diab","value"),
-     Input("chk-stroke","value"),Input("chk-heart","value"),
-     Input("chk-exer","value"),Input("chk-puzz","value"),
-     Input("chk-social","value"),Input("chk-tech","value"),
-     Input("chk-techview","value")]
-)
-def update_prediction(r1,r2,vs,ori,s7,age,edu,dep,adl,
-                       sex,urban,htn,diab,stroke,heart,exer,puzz,social,tech,techview):
-    row = {
-        "recuerdo1":r1,"recuerdo2":r2,"visualscan":vs,"orientacion":ori,"serial7":s7,
-        "edad":age,"educacion":edu,"n_sint_depr":dep,"n_abvd":adl,
-        "sexo":1 if sex else 0,"urbano":1 if urban else 0,
-        "hipertension":1 if htn else 0,"diabetes":1 if diab else 0,
-        "embolia":1 if stroke else 0,"infarto":1 if heart else 0,
-        "ejer_3_por_sem":1 if exer else 0,"cruci_rompe":1 if puzz else 0,
-        "asiste_club":1 if social else 0,"comu_telef_comp":1 if tech else 0,
-    }
-    result = svc.predict(row)
-
-    if result.get("abstain"):
-        abst = html.Div(style={"backgroundColor":"#fef9c3","border":"1px solid #fde047",
-                                "borderRadius":"10px","padding":"16px"},
-                        children=[html.Strong("ΓÜá Abstaining:"),html.Span(" "+result["reason"])])
-        return abst,[],""," -- ms",[],None
-
-    if result.get("error"):
-        err = html.Div(style={"backgroundColor":"#fee2e2","border":"1px solid #f87171",
-                               "borderRadius":"10px","padding":"16px"},
-                       children=[html.Strong("Γ¥î Invalid Input: "),html.Span(str(result["messages"]))])
-        return err,[],""," -- ms",[],None
-
-    p=result["risk_calibrated"]; band=result["risk_band"]
-    raw=result["risk_raw"]; lat=result["latency_ms"]
-    sents=result["sentences"]; summ=result["summary"]
-
-    band_colors={"Low":("#d1fae5","#065f46",MINT),"Moderate":("#fef3c7","#92400e",AMBER),
-                 "High":("#fee2e2","#991b1b",ROSE),"Very High":("#fce7f3","#831843","#db2777")}
-    bg,txt,score_c=band_colors.get(band,("#f1f5f9",DARK,INDIGO))
-
-    matrix, _ = svc.build_matrix_with_unknowns(pd.DataFrame([row]))
-    baseline_probability = baseline.predict_proba(matrix)[0]
-    risk_card = html.Div(style={"display":"flex","justifyContent":"space-between","alignItems":"center"}, children=[
-        html.Div([
-            html.Div("CALIBRATED RISK PROBABILITY",style={"fontSize":"10px","color":MUTED,"fontWeight":"700","letterSpacing":"1px"}),
-            html.Div(f"{p*100:.1f}%",style={"fontSize":"44px","fontWeight":"900","color":score_c,"lineHeight":"1.1"}),
-            html.Div(f"Cognitive-only baseline: {baseline_probability:.1%}", style={"fontSize":"11px","color":MUTED}),
-            html.Div(f"Uncalibrated GBDT: {raw*100:.1f}%",style={"fontSize":"11px","color":MUTED}),
-        ]),
-        html.Div([
-            html.Span(f"ΓùÅ {band.upper()} RISK",
-                      style={"backgroundColor":bg,"color":txt,"padding":"8px 18px","borderRadius":"12px",
-                             "fontWeight":"800","fontSize":"13px","display":"block"}),
-            html.Div("Risk estimate only ΓÇö not a diagnosis",style={"fontSize":"10px","color":MUTED,"marginTop":"6px"}),
-        ])
-    ])
-
-    narrative_els=[
-        html.Div(style={"display":"flex","alignItems":"flex-start","gap":"10px","marginBottom":"10px"},children=[
-            html.Span("ΓùÅ",style={"color":ROSE if "increases" in s else SKY,"fontSize":"16px","lineHeight":"1.4"}),
-            html.Span(s,style={"fontSize":"13px","color":DARK,"lineHeight":"1.6"})
-        ]) for s in sents
-    ] or [html.P("No significant drivers identified.",style={"color":MUTED,"fontSize":"13px"})]
-
-    tech_content=[]
-    if "show" in (techview or []) and result.get("technical"):
-        items = sorted(result["shap"], key=lambda item: abs(item["shap"]), reverse=True)
-        shown = items[:12]
-        labels = [item["label"] for item in shown]
-        impacts = [item["shap"] for item in shown]
-        if len(items) > len(shown):
-            labels.append("Other features (combined)")
-            impacts.append(sum(item["shap"] for item in items[len(shown):]))
-        base = result["technical"]["base_value"]
-        starts = base + np.cumsum([0.0] + impacts[:-1])
-        fig = go.Figure(go.Bar(
-            x=impacts, base=starts, y=labels, orientation="h",
-            marker_color=[ROSE if delta > 0 else SKY for delta in impacts],
-            customdata=impacts, hovertemplate="%{y}: %{customdata:+.3f}<extra></extra>",
-        ))
-        fig.add_vline(x=base, line_dash="dot", annotation_text="Base")
-        fig.add_vline(x=base + sum(impacts), line_dash="dash", annotation_text="Prediction")
-        fig.update_layout(margin=dict(l=10,r=10,t=20,b=20),
-                          paper_bgcolor="rgba(0,0,0,0)",plot_bgcolor="rgba(0,0,0,0)",
-                          xaxis=dict(title="Raw model log-odds",color=MUTED,gridcolor="#e2e8f0"),
-                          yaxis=dict(color=DARK,tickfont=dict(size=10)),
-                          font=dict(color=DARK,family="Plus Jakarta Sans, sans-serif"))
-        tech_content=[html.H4("Technical SHAP Waterfall",style={"color":MUTED,"fontWeight":"700","fontSize":"13px"}),
-                      dcc.Graph(figure=fig,style={"height":"320px"})]
-
-    # Store result for Save button
-    prediction_store = {
-        "row": row, "risk_pct": round(p*100,1), "risk_band": band,
-        "top_driver": sents[0][:80] if sents else "",
-        "narrative": "\n".join(sents),
-    }
-
-    unknown_note = []
-    if result.get("unknown_features"):
-        n=len(result["unknown_features"])
-        unknown_note=[html.Div(f"Γä╣ {n} feature(s) assumed population average: "
-                               +", ".join(result["unknown_features"][:4]),
-                               style={"fontSize":"11px","color":MUTED,"marginTop":"8px","fontStyle":"italic"})]
-
-    return risk_card, narrative_els+unknown_note, summ, f"ΓÜí {lat:.1f} ms", tech_content, prediction_store
-
-
-# Save assessment callback
-@callback(
-    Output("save-status","children"),
-    Input("save-btn","n_clicks"),
-    [State("save-label","value"),State("last-prediction","data"),State("session","data"),
-     State("sl-age","value"),State("chk-sex","value")],
-    prevent_initial_call=True,
-)
-def save_patient(n, label, pred_data, session, age, sex):
-    if not n or not pred_data or not session or not session.get("doctor_id"):
-        return ""
-    if not label:
-        label = f"Patient (Age {int(age or 0)})"
-    sex_str = "Male" if sex else "Female"
-    save_assessment(
-        doctor_id=session["doctor_id"],
-        patient_label=label,
-        age=float(age or 0),
-        sex=sex_str,
-        risk_pct=pred_data["risk_pct"],
-        risk_band=pred_data["risk_band"],
-        top_driver=pred_data["top_driver"],
-        narrative=pred_data["narrative"],
-        feature_dict=pred_data["row"],
-        result_dict=pred_data,
-    )
-    return f"Γ£ô Saved ΓÇö {label} ({pred_data['risk_pct']:.1f}% {pred_data['risk_band']} risk)"
-
-
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-# TAB 2 ΓÇö COHORT SCREENING
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-def _layout_cohort():
-    return html.Div([
-        card([
-            html.H3("Cohort Batch Screening",style={"marginTop":0,"color":INDIGO,"fontWeight":"700","fontSize":"15px"}),
-            html.P("Upload CSV/Excel. All predictions use the same RiskService as Tab 1.",
-                   style={"color":MUTED,"fontSize":"13px","marginBottom":"14px"}),
-            html.Div(style={"display":"flex","gap":"12px","alignItems":"center","marginBottom":"16px"},children=[
-                dcc.Upload(id="upload-batch",
-                           children=html.Div(["≡ƒôé Drag & Drop or ",html.A("Browse CSV/Excel")],
-                                             style={"textAlign":"center","padding":"18px","cursor":"pointer","color":INDIGO}),
-                           style={"border":f"2px dashed {INDIGO}","borderRadius":"10px","flex":"1",
-                                  "backgroundColor":"#eef2ff"},multiple=False),
-            ]),
-            html.Div(id="upload-status"),
-        ],{"marginBottom":"18px"}),
-        html.Div(id="batch-table-container"),
-        html.Div(id="patient-report-panel"),
-    ])
-
-
-@callback(
-    [Output("batch-store","data"),Output("upload-status","children"),Output("batch-table-container","children")],
-    Input("upload-batch","contents"),
-    State("upload-batch","filename"),
-    prevent_initial_call=True,
-)
-def process_upload(contents, filename):
-    if contents is None: return None,"",[],
-    _,content_string=contents.split(",")
-    decoded=base64.b64decode(content_string)
-    try:
-        df=pd.read_csv(io.StringIO(decoded.decode("utf-8"))) if filename.endswith(".csv") else pd.read_excel(io.BytesIO(decoded))
-    except Exception as e:
-        return None,html.Div(f"Γ¥î Parse error: {e}",style={"color":ROSE}),[]
-
-    clean_df,problems=svc.validate_batch(df)
-    out_df=svc.predict_batch(df)
-    status=[html.P(f"Γ£à {len(out_df)} patients processed | {len(problems)} issue(s).",
-                   style={"color":MINT,"fontWeight":"700","fontSize":"13px"})]
-    if problems:
-        for p in problems[:5]:
-            status.append(html.P(f"Row {p['row']}: {p['message']}",style={"color":ROSE,"fontSize":"12px"}))
-
-    cols_show=[c for c in ["edad","sexo","risk_calibrated","risk_band","data_quality_flag"] if c in out_df.columns]
-    disp_df=out_df[cols_show].copy()
-    if "risk_calibrated" in disp_df.columns:
-        disp_df["risk_calibrated"]=disp_df["risk_calibrated"].apply(lambda x: f"{x*100:.1f}%" if pd.notnull(x) else "ERROR")
-
-    table_card=card([
-        html.H4("Batch Results ΓÇö click a row to see full report",style={"color":INDIGO,"fontWeight":"700","marginTop":0}),
-        dash_table.DataTable(id="batch-table",
-            columns=[{"name":c,"id":c} for c in disp_df.columns],
-            data=disp_df.to_dict("records"),row_selectable="single",
-            sort_action="native",filter_action="native",page_size=15,
-            style_table={"overflowX":"auto"},
-            style_header={"backgroundColor":"#f8fafc","fontWeight":"700","fontSize":"12px","color":MUTED},
-            style_cell={"fontSize":"13px","padding":"8px 12px","color":DARK},
-            style_data_conditional=[
-                {"if":{"filter_query":"{risk_band} = 'High'"},   "backgroundColor":"#fee2e2"},
-                {"if":{"filter_query":"{risk_band} = 'Very High'"},"backgroundColor":"#fce7f3"},
-                {"if":{"filter_query":"{risk_band} = 'Low'"},    "backgroundColor":"#d1fae5"},
-                {"if":{"filter_query":"{risk_band} = 'Moderate'"},"backgroundColor":"#fef3c7"},
-            ]),
-    ])
-    return out_df.to_json(date_format="iso",orient="split"),status,table_card
-
-
-@callback(Output("patient-report-panel","children"),
-          [Input("batch-table","selected_rows"),Input("batch-store","data")],
-          prevent_initial_call=True)
-def show_patient_report(selected_rows, store_data):
-    if not selected_rows or store_data is None: return []
-    idx=selected_rows[0]
-    df=pd.read_json(io.StringIO(store_data),orient="split")
-    row=df.iloc[idx]
-    result=svc.explain_single_from_batch(row)
-    if result.get("abstain"): return card([html.P(f"ΓÜá {result['reason']}",style={"color":AMBER})])
-    if result.get("error"):   return card([html.P(f"Γ¥î {result['messages']}",style={"color":ROSE})])
-    p=result["risk_calibrated"]; band=result["risk_band"]
-    bc={"Low":("#d1fae5","#065f46"),"Moderate":("#fef3c7","#92400e"),"High":("#fee2e2","#991b1b"),"Very High":("#fce7f3","#831843")}
-    bg,tc=bc.get(band,("#f1f5f9",DARK))
-    return card([
-        html.Div(style={"display":"flex","justifyContent":"space-between","alignItems":"center","marginBottom":"14px"},children=[
-            html.H3(f"Patient Report ΓÇö Row {idx+1}",style={"margin":0,"color":INDIGO,"fontWeight":"700","fontSize":"15px"}),
-            html.Span(f"{p*100:.1f}% ΓÇö {band} Risk",
-                      style={"backgroundColor":bg,"color":tc,"padding":"6px 14px","borderRadius":"10px","fontWeight":"800","fontSize":"13px"}),
-        ]),
-        html.Div([html.Div(style={"display":"flex","alignItems":"flex-start","gap":"10px","marginBottom":"8px"},children=[
-            html.Span("ΓùÅ",style={"color":ROSE if "increases" in s else SKY,"fontSize":"16px"}),
-            html.Span(s,style={"fontSize":"13px","color":DARK,"lineHeight":"1.6"})
-        ]) for s in result["sentences"]]),
-        html.Div(result["summary"],style={"backgroundColor":"#f8fafc","borderRadius":"8px","padding":"12px",
-                                          "fontSize":"13px","color":MUTED,"marginTop":"12px","lineHeight":"1.6"}),
-    ],{"marginTop":"18px"})
-
-
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-# TAB 3 ΓÇö CALIBRATION
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-def render_population_analytics():
-    iso_p  = svc.model.predict_proba(test_df, method="isotonic")
-    df_vis = test_df.copy()
-    df_vis["risk_score"]  = iso_p
-    df_vis["risk_pct"]    = (iso_p * 100).round(1)
-    df_vis["risk_bucket"] = pd.cut(iso_p, bins=[0,.20,.50,float("inf")], right=False,
-                                   labels=["Low (<20%)","Moderate (20-50%)","High (ΓëÑ50%)"])
-
-    # Risk distribution histogram
-    fig_dist = go.Figure()
-    for bucket, color in [("Low (<20%)", MINT), ("Moderate (20-50%)", AMBER), ("High (ΓëÑ50%)", ROSE)]:
-        mask = df_vis["risk_bucket"] == bucket
-        fig_dist.add_trace(go.Histogram(
-            x=df_vis.loc[mask,"risk_score"], name=bucket,
-            nbinsx=20, marker_color=color, opacity=0.8,
-        ))
-    fig_dist.update_layout(
-        barmode="stack",
-        title=dict(text="Cohort Risk Score Distribution", font=dict(size=13, color=DARK), x=0),
-        xaxis=dict(title="Predicted Risk Score", color=MUTED),
-        yaxis=dict(title="Patient Count", color=MUTED),
-        height=300,
-    )
-
-    # Age vs Risk scatter
-    fig_age = go.Figure()
-    for bucket, color in [("Low (<20%)", MINT), ("Moderate (20-50%)", AMBER), ("High (ΓëÑ50%)", ROSE)]:
-        mask = df_vis["risk_bucket"] == bucket
-        fig_age.add_trace(go.Scatter(
-            x=df_vis.loc[mask,"edad"],
-            y=df_vis.loc[mask,"risk_score"],
-            mode="markers", name=bucket,
-            marker=dict(color=color, size=5, opacity=0.6),
-        ))
-    fig_age.update_layout(
-        title=dict(text="Age vs Predicted Risk Score", font=dict(size=13, color=DARK), x=0),
-        xaxis=dict(title="Age (years)", color=MUTED),
-        yaxis=dict(title="Predicted Risk", color=MUTED),
-        height=300,
-    )
-
-    # Cognitive score vs Risk
-    fig_cog = go.Figure(go.Scatter(
-        x=df_vis["composite_cog_score"],
-        y=df_vis["risk_score"],
-        mode="markers",
-        marker=dict(
-            color=df_vis["risk_score"],
-            colorscale=[[0,MINT],[0.5,AMBER],[1,ROSE]],
-            size=4, opacity=0.5,
-            colorbar=dict(title="Risk", tickfont=dict(color=MUTED)),
+            ],
         ),
-    ))
-    fig_cog.update_layout(
-        title=dict(text="Composite Cognitive Score vs Predicted Risk", font=dict(size=13, color=DARK), x=0),
-        xaxis=dict(title="Composite Cognitive Score (z-normalized)", color=MUTED),
-        yaxis=dict(title="Predicted Risk", color=MUTED),
-        height=300,
-    )
 
-    # Sex breakdown pie
-    sex_risk = df_vis.groupby("sex_label")["risk_score"].mean().reset_index()
-    fig_pie = go.Figure(go.Pie(
-        labels=sex_risk["sex_label"],
-        values=sex_risk["risk_score"],
-        marker=dict(colors=[SKY, PURPLE]),
-        hole=0.5,
-        textinfo="label+percent",
-        textfont=dict(color=DARK, size=12),
-    ))
-    fig_pie.update_layout(
-        title=dict(text="Avg Risk ΓÇö Male vs Female", font=dict(size=13, color=DARK), x=0),
-        height=300,
-    )
+        # Main tabs
+        html.Div(style={"padding": "0 32px"}, children=[
+            dcc.Tabs(
+                id="main-tabs", value="patient-calculator",
+                style={"borderBottom": f"1px solid {BORDER_SUBTLE}"},
+                children=[
+                    dcc.Tab(label="🏥 Patient Calculator",   value="patient-calculator",
+                            style=TAB_STYLE, selected_style=TAB_SEL),
+                    dcc.Tab(label="📊 Calibration Inspector", value="calibration-tab",
+                            style=TAB_STYLE, selected_style=TAB_SEL),
+                    dcc.Tab(label="⚖️ Fairness Auditor",     value="fairness-tab",
+                            style=TAB_STYLE, selected_style=TAB_SEL),
+                    dcc.Tab(label="🧪 Negative Tests",        value="negative-tests-tab",
+                            style=TAB_STYLE, selected_style=TAB_SEL),
+                    dcc.Tab(label="📈 Population Analytics",  value="population-tab",
+                            style=TAB_STYLE, selected_style=TAB_SEL),
+                ],
+            ),
+            html.Div(id="tab-content", style={"paddingTop": "24px", "paddingBottom": "40px"}),
+        ]),
+    ],
+)
 
-    # Feature correlation heatmap
-    num_feats = ["recuerdo1","recuerdo2","visualscan","edad","educacion","n_sint_depr","bmi_imp","composite_cog_score"]
-    corr_df   = df_vis[num_feats + ["risk_score"]].dropna().corr()
-    labels    = num_feats + ["risk_score"]
-    fig_heat  = go.Figure(go.Heatmap(
-        z=corr_df.values,
-        x=labels, y=labels,
-        colorscale=[[0,ROSE],[0.5,"rgba(99,179,237,0.1)"],[1,MINT]],
-        zmid=0, zmin=-1, zmax=1,
-        text=corr_df.values.round(2),
-        texttemplate="%{text}",
-        textfont=dict(size=9, color=DARK),
-        colorbar=dict(tickfont=dict(color=MUTED)),
-    ))
-    fig_heat.update_layout(
-        title=dict(text="Feature Correlation Matrix", font=dict(size=13, color=DARK), x=0),
-        xaxis=dict(tickfont=dict(size=10, color=MUTED), color=MUTED),
-        yaxis=dict(tickfont=dict(size=10, color=MUTED), color=MUTED),
-        height=380,
-        margin=dict(l=20,r=20,t=36,b=60),
-    )
 
+# ── Tab router ───────────────────────────────────────────────────────────────
+@app.callback(Output("tab-content", "children"), Input("main-tabs", "value"))
+def render_tab(tab):
+    if REVIEW_MODE and tab == "fairness-tab":
+        return render_historical_fairness()
+    if REVIEW_MODE and tab == "population-tab":
+        return card([html.P("Population analytics requires cohort observations and is unavailable in the synthetic review.")])
+    if tab == "patient-calculator":   return render_patient_calculator()
+    if tab == "calibration-tab":      return render_calibration_inspector()
+    if tab == "fairness-tab":         return render_fairness_auditor()
+    if tab == "negative-tests-tab":   return render_negative_tests()
+    if tab == "population-tab":       return render_population_analytics()
+    return html.P("Select a tab above.")
+
+
+# ════════════════════════════════════════════════════════════════════
+#  TAB 1 — PATIENT CALCULATOR
+# ════════════════════════════════════════════════════════════════════
+def render_patient_calculator():
     return html.Div([
-        html.H3("Population Analytics"),
-        html.Div(style={"display":"grid","gridTemplateColumns":"1.2fr 1fr","gap":"20px","marginBottom":"20px"}, className="grid-2col", children=[
-            card([dcc.Graph(figure=fig_dist, config={"displayModeBar":False})], style_override={"marginBottom":"0"}),
-            card([dcc.Graph(figure=fig_age,  config={"displayModeBar":False})], style_override={"marginBottom":"0"}),
-        ]),
-        html.Div(style={"display":"grid","gridTemplateColumns":"1.5fr 1fr","gap":"20px","marginBottom":"20px"}, className="grid-2col", children=[
-            card([dcc.Graph(figure=fig_cog, config={"displayModeBar":False})], style_override={"marginBottom":"0"}),
-            card([dcc.Graph(figure=fig_pie, config={"displayModeBar":False})], style_override={"marginBottom":"0"}),
-        ]),
-        card([dcc.Graph(figure=fig_heat, config={"displayModeBar":False})], style_override={"marginBottom":"0"}),
-    ])
-
-
-def _layout_calibration():
-    uncalib=svc.model.predict_uncalibrated(test_df)
-    platt=svc.model.predict_proba(test_df,method="platt")
-    iso=svc.model.predict_proba(test_df,method="isotonic")
-    y=test_df["dementia_risk"].values
-    bins=np.linspace(0,1,11)
-    def cal_xy(probs):
-        x,y2=[],[]
-        for i in range(10):
-            m=(probs>bins[i])&(probs<=bins[i+1])
-            if m.sum()>0: x.append(probs[m].mean()); y2.append(y[m].mean())
-        return x,y2
-    ux,uy=cal_xy(uncalib); px,py=cal_xy(platt); ix,iy=cal_xy(iso)
-    ece_u=ProbabilityCalibrator.calculate_ece(y,uncalib)
-    ece_p=ProbabilityCalibrator.calculate_ece(y,platt)
-    ece_i=ProbabilityCalibrator.calculate_ece(y,iso)
-    fig=go.Figure()
-    fig.add_trace(go.Scatter(x=[0,1],y=[0,1],mode="lines",name="Perfect",line=dict(dash="dash",color="#94a3b8")))
-    fig.add_trace(go.Scatter(x=ux,y=uy,mode="lines+markers",name=f"Uncalibrated (ECE={ece_u:.4f})",line=dict(color=ROSE)))
-    fig.add_trace(go.Scatter(x=px,y=py,mode="lines+markers",name=f"Platt (ECE={ece_p:.4f})",line=dict(color=AMBER)))
-    fig.add_trace(go.Scatter(x=ix,y=iy,mode="lines+markers",name=f"Isotonic Γ£ô (ECE={ece_i:.4f})",line=dict(color=MINT,width=3)))
-    fig.update_layout(title="Reliability Diagram",paper_bgcolor="rgba(0,0,0,0)",plot_bgcolor="rgba(0,0,0,0)",
-                      xaxis=dict(title="Mean Predicted Probability",color=MUTED,gridcolor="#e2e8f0"),
-                      yaxis=dict(title="Observed Fraction Positive",color=MUTED,gridcolor="#e2e8f0"),
-                      font=dict(color=DARK,family="Plus Jakarta Sans, sans-serif"))
-    return card([html.H3("Probability Calibration Inspector",style={"marginTop":0,"color":INDIGO,"fontWeight":"700"}),
-                 dcc.Graph(figure=fig,style={"height":"500px"}),
-                 html.Div(style={"display":"flex","gap":"16px","marginTop":"16px"},children=[
-                     _kpi_chip(f"ECE Uncalib: {ece_u:.4f}",ROSE),
-                     _kpi_chip(f"ECE Platt: {ece_p:.4f}",AMBER),
-                     _kpi_chip(f"ECE Isotonic: {ece_i:.4f} Γ£ô",MINT),
-                 ])])
-
-
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-# TAB 4 ΓÇö FAIRNESS
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-def _layout_fairness():
-    iso_p=svc.model.predict_proba(test_df,method="isotonic")
-    GAP_TOL=CFG["kpi"]["fairness_gap_max"]
-    groups,tprs,fprs,aurocs,labels=[],[],[],[],[]
-    for dim in ["sex_label","edu_subgroup","age_subgroup"]:
-        if dim not in test_df.columns: continue
-        audit=auditor.evaluate_subgroup_fairness(test_df,iso_p,dim)
-        for sg,vals in audit.get("subgroups",{}).items():
-            lbl=f"{dim.replace('_label','').replace('_subgroup','').title()}: {sg}"
-            labels.append(lbl); tprs.append(vals["tpr"]); fprs.append(vals["fpr"]); aurocs.append(vals["auroc"])
-    fig=go.Figure()
-    fig.add_trace(go.Bar(x=labels,y=tprs,name="TPR",marker_color=MINT))
-    fig.add_trace(go.Bar(x=labels,y=fprs,name="FPR",marker_color=AMBER))
-    fig.add_trace(go.Bar(x=labels,y=aurocs,name="AUROC",marker_color=INDIGO))
-    fig.update_layout(barmode="group",title="Equalized Odds ΓÇö Subgroup Audit",
-                      paper_bgcolor="rgba(0,0,0,0)",plot_bgcolor="rgba(0,0,0,0)",
-                      xaxis=dict(color=MUTED),yaxis=dict(title="Score",color=MUTED,gridcolor="#e2e8f0"),
-                      font=dict(color=DARK,family="Plus Jakarta Sans, sans-serif"))
-    chips=[]
-    for dim in ["sex_label","edu_subgroup"]:
-        if dim not in test_df.columns: continue
-        audit=auditor.evaluate_subgroup_fairness(test_df,iso_p,dim)
-        eo=audit.get("equalized_odds_gap",1.0); ok=eo<=GAP_TOL
-        chips.append(_kpi_chip(f"{'Γ£ô' if ok else 'Γ£ù'} {dim.replace('_',' ').title()} EO-gap={eo:.3f}",MINT if ok else ROSE))
-    return card([html.H3("Subgroup Fairness Audit",style={"marginTop":0,"color":INDIGO,"fontWeight":"700"}),
-                 html.Div(chips,style={"display":"flex","gap":"12px","flexWrap":"wrap","marginBottom":"16px"}),
-                 dcc.Graph(figure=fig,style={"height":"460px"})])
-
-
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-# TAB 5 ΓÇö NEGATIVE TESTS
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-def _layout_neg_tests():
-    cards=[]
-    for k,v in cached_neg.items():
-        ok=v.get("status","PASS")=="PASS"
-        evidence=v.get("evidence",[])
-        cards.append(html.Div(style={
-            "backgroundColor":"#f8fafc","padding":"16px 20px","borderRadius":"12px",
-            "border":f"1.5px solid {'#bbf7d0' if ok else '#fca5a5'}","marginBottom":"12px"
-        },children=[
-            html.Div(style={"display":"flex","justifyContent":"space-between","alignItems":"center"},children=[
-                html.Span(f"[{k}] {v.get('name',k)}",style={"fontWeight":"800","fontSize":"14px","color":INDIGO}),
-                html.Span(f"ΓùÅ {'PASS' if ok else 'FAIL'}",
-                          style={"backgroundColor":"#d1fae5" if ok else "#fee2e2",
-                                 "color":"#065f46" if ok else "#991b1b",
-                                 "padding":"4px 12px","borderRadius":"12px","fontWeight":"800","fontSize":"12px"}),
+        # Controls row
+        html.Div(style={"display": "grid", "gridTemplateColumns": "1fr 1fr", "gap": "20px", "marginBottom": "20px"}, children=[
+            card([
+                section_title("Select Patient", "👤"),
+                dcc.Dropdown(
+                    id="patient-selector", options=pat_opts, value=0, clearable=False,
+                    style={"fontSize": "13px"},
+                ),
             ]),
-            html.P(v.get("safe_behavior",""),style={"color":MUTED,"fontSize":"12px","margin":"8px 0 0","lineHeight":"1.5"}),
-            html.Ul([html.Li(e,style={"fontSize":"11px","color":MUTED,"lineHeight":"1.5"}) for e in evidence]) if evidence else None,
-        ]))
-    return card([html.H3("Negative Test Campaign NT-1 ΓåÆ NT-6",style={"marginTop":0,"color":INDIGO,"fontWeight":"700"}),
-                 html.Div(cards)])
-
-
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-# TAB 6 ΓÇö ABLATION
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-def _layout_ablation():
-    rows_exp=[{"Set":k.replace("_"," "),"AUROC":v.get("auroc",0),"ECE":v.get("ece",0),
-               "EO-gap":v.get("eo_gap",0),"#Features":v.get("n_features",0)}
-              for k,v in cached_ablation_exp.items()]
-    labels_e=[r["Set"] for r in rows_exp]
-    auroc_e=[r["AUROC"] for r in rows_exp]
-    ece_e=[r["ECE"] for r in rows_exp]
-    nfeat_e=[r["#Features"] for r in rows_exp]
-
-    fig=go.Figure()
-    fig.add_trace(go.Scatter(x=list(range(len(labels_e))),y=auroc_e,mode="lines+markers",
-        name="AUROC",marker=dict(color=MINT,size=9),line=dict(color=MINT,width=3),text=labels_e,
-        hovertemplate="<b>%{text}</b><br>AUROC: %{y:.4f}<extra></extra>"))
-    fig.add_trace(go.Scatter(x=list(range(len(labels_e))),y=ece_e,mode="lines+markers",
-        name="ECE (right axis)",yaxis="y2",marker=dict(color=ROSE,size=7),
-        line=dict(color=ROSE,width=2,dash="dot"),text=labels_e,
-        hovertemplate="<b>%{text}</b><br>ECE: %{y:.4f}<extra></extra>"))
-    fig.update_layout(title="AUROC & ECE Progression ΓÇö 10-Step Tier-1 Expansion",
-        paper_bgcolor="rgba(0,0,0,0)",plot_bgcolor="rgba(0,0,0,0)",
-        xaxis=dict(tickvals=list(range(len(labels_e))),
-                   ticktext=[f"Step {i+1}" for i in range(len(labels_e))],color=MUTED,gridcolor="#e2e8f0"),
-        yaxis=dict(title="AUROC",color=MINT,range=[0.93,0.99],gridcolor="#e2e8f0"),
-        yaxis2=dict(title="ECE",overlaying="y",side="right",color=ROSE,range=[0,0.012],showgrid=False),
-        legend=dict(orientation="h",y=-0.25),
-        font=dict(color=DARK,family="Plus Jakarta Sans, sans-serif"),margin=dict(t=50,b=60))
-
-    for r in rows_exp:
-        r["AUROC"]=f"{r['AUROC']:.4f}"; r["ECE"]=f"{r['ECE']:.4f}"; r["EO-gap"]=f"{r['EO-gap']:.4f}"
-
-    if rows_exp:
-        best=max(rows_exp,key=lambda x:float(x["AUROC"]))
-        base=rows_exp[0]; delta=float(best["AUROC"])-float(base["AUROC"])
-        chips=html.Div(style={"display":"flex","gap":"12px","flexWrap":"wrap","marginBottom":"18px"},children=[
-            _kpi_chip(f"Best AUROC: {best['AUROC']}",MINT),
-            _kpi_chip(f"Delta vs Cognitive-only: +{delta:.4f}",INDIGO),
-            _kpi_chip(f"Best ECE: {min(rows_exp,key=lambda x:float(x['ECE']))['ECE']}",SKY),
-            _kpi_chip("Real MHAS data only ΓÇö no simulation",AMBER),
-        ])
-    else:
-        chips=html.Div("Run ablation_expanded.py first.",style={"color":ROSE})
-
-    return card([
-        html.H3("≡ƒº¼ Modality Ablation ΓÇö Tier-1 Expanded Study",style={"marginTop":0,"color":INDIGO,"fontWeight":"700"}),
-        html.Div(style={"backgroundColor":"#fef9c3","border":"1px solid #fde047","borderRadius":"10px",
-                        "padding":"10px 16px","marginBottom":"18px","fontSize":"12px","color":"#78350f"},children=[
-            html.Strong("ΓÜá Evidence Integrity: "),
-            "Simulated biomarkers excluded from all headline claims."
+            card([
+                section_title("Feature Overrides", "🎚️"),
+                html.Div(id="slider-panel", children=_build_sliders(test_df.iloc[0])),
+            ]),
         ]),
-        chips,
-        dcc.Graph(figure=fig,style={"height":"380px","marginBottom":"18px"}),
-        dash_table.DataTable(columns=[{"name":c,"id":c} for c in ["Set","AUROC","ECE","EO-gap","#Features"]],
-            data=rows_exp,sort_action="native",
-            style_header={"backgroundColor":"#f8fafc","fontWeight":"700","fontSize":"12px","color":MUTED},
-            style_cell={"fontSize":"12px","padding":"8px 12px","color":DARK}),
+
+        # Risk cards row
+        html.Div(id="risk-score-card", style={"marginBottom": "20px"}),
+
+        # XAI panel
+        card([
+            section_title("Explainable AI — SHAP Analysis", "🔬"),
+            dcc.Tabs(
+                id="xai-tabs", value="xai-waterfall",
+                style={"borderBottom": f"1px solid {BORDER_SUBTLE}", "marginBottom": "16px"},
+                children=[
+                    dcc.Tab(label="📉 Waterfall",        value="xai-waterfall",
+                            style=TAB_STYLE, selected_style=TAB_SEL),
+                    dcc.Tab(label="🔴 Top-5 Risk Drivers", value="xai-top5-risk",
+                            style=TAB_STYLE, selected_style=TAB_SEL),
+                    dcc.Tab(label="🟢 Protective Factors", value="xai-top5-prot",
+                            style=TAB_STYLE, selected_style=TAB_SEL),
+                    dcc.Tab(label="⚠️ Missing / Imputed",  value="xai-imputed",
+                            style=TAB_STYLE, selected_style=TAB_SEL),
+                ],
+            ),
+            html.Div(id="xai-panel-content"),
+            html.Div(id="xai-narrative", style={
+                "marginTop": "16px", "padding": "14px 18px",
+                "backgroundColor": INDIGO + "0a",
+                "border": f"1px solid {INDIGO}30",
+                "borderRadius": "8px",
+                "fontSize": "13px", "color": TEXT_SECONDARY,
+                "lineHeight": "1.7",
+            }),
+        ]),
     ])
 
 
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-# TAB 7 ΓÇö MY PATIENTS  (doctor-specific SQLite records)
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-def _layout_my_patients(doctor_id: int):
-    assessments = get_doctor_assessments(doctor_id)
+def _build_sliders(row):
+    children = []
+    for feat, label, lo, hi, step, default in SLIDER_FEATURES:
+        try:
+            val = float(row.get(feat, default)) if hasattr(row, "get") else default
+            if not np.isfinite(val):
+                val = default
+        except Exception:
+            val = default
+        children.append(html.Div(style={"marginBottom": "12px"}, children=[
+            html.Div(style={"display": "flex", "justifyContent": "space-between"}, children=[
+                html.Span(label, style={"fontSize": "12px", "color": TEXT_SECONDARY, "fontWeight": "600"}),
+                html.Span(id={"type": "slider-val", "feat": feat},
+                          children=str(val),
+                          style={"fontSize": "12px", "color": INDIGO, "fontWeight": "700"}),
+            ]),
+            dcc.Slider(id={"type": "feat-slider", "feat": feat},
+                       min=lo, max=hi, step=step, value=val,
+                       marks=None, tooltip={"always_visible": False},
+                       className="feature-slider"),
+        ]))
+    return children
 
-    if not assessments:
-        return card([
-            html.H3("≡ƒôï My Saved Patients", style={"marginTop":0,"color":INDIGO,"fontWeight":"700"}),
-            html.Div(style={"textAlign":"center","padding":"40px","color":MUTED}, children=[
-                html.Div("≡ƒùé∩╕Å", style={"fontSize":"48px","marginBottom":"12px"}),
-                html.P("No patients saved yet. Use the Calculator tab to assess a patient, "
-                       "then click ≡ƒÆ╛ Save to store them here.",
-                       style={"fontSize":"14px","lineHeight":"1.6"}),
-            ])
-        ])
 
-    # Summary chips
-    n_total = len(assessments)
-    n_high  = sum(1 for a in assessments if a["risk_band"] in ("High","Very High"))
-    avg_risk = sum(a["risk_pct"] for a in assessments) / n_total
+# Update slider value labels
+@app.callback(
+    Output({"type": "slider-val", "feat": dash.MATCH}, "children"),
+    Input({"type": "feat-slider", "feat": dash.MATCH}, "value"),
+)
+def update_slider_label(val):
+    return f"{val:.1f}" if val is not None else "—"
 
-    band_colors={"Low":"#d1fae5","Moderate":"#fef3c7","High":"#fee2e2","Very High":"#fce7f3"}
-    band_text={"Low":"#065f46","Moderate":"#92400e","High":"#991b1b","Very High":"#831843"}
+
+# ── Main prediction callback ──────────────────────────────────────────────────
+@app.callback(Output("slider-panel", "children"), Input("patient-selector", "value"))
+def sliders_for_patient(index):
+    return _build_sliders(test_df.iloc[index or 0])
+
+
+@app.callback(
+    Output("risk-score-card",   "children"),
+    Output("xai-panel-content", "children"),
+    Output("xai-narrative",     "children"),
+    Input("patient-selector",   "value"),
+    Input({"type": "feat-slider", "feat": "recuerdo2"},   "value"),
+    Input({"type": "feat-slider", "feat": "recuerdo1"},   "value"),
+    Input({"type": "feat-slider", "feat": "orientacion"}, "value"),
+    Input({"type": "feat-slider", "feat": "serial7"},     "value"),
+    Input({"type": "feat-slider", "feat": "educacion"},   "value"),
+    Input({"type": "feat-slider", "feat": "n_sint_depr"}, "value"),
+    Input("xai-tabs", "value"),
+)
+def update_patient_view(pat_idx, s_rec2, s_rec1, s_ori, s_ser7, s_edu, s_dep, xai_tab):
+    # Build patient dataframe
+    base_row = test_df.iloc[pat_idx].copy() if pat_idx is not None else test_df.iloc[0].copy()
+    p_df     = pd.DataFrame([base_row])
+
+    overrides = {
+        "recuerdo2": s_rec2, "recuerdo1": s_rec1,
+        "orientacion": s_ori, "serial7": s_ser7,
+        "educacion": s_edu, "n_sint_depr": s_dep,
+    }
+    for feat, val in overrides.items():
+        if val is not None and feat in p_df.columns:
+            p_df.at[p_df.index[0], feat] = float(val)
+
+    # --- Predict ---
+    try:
+        result = svc.predict(p_df.iloc[0].to_dict())
+        if result.get("abstain") or result.get("error"):
+            reason = result.get("reason") or " ".join(result.get("messages", []))
+            return html.P(reason), None, None
+        prob = float(result["risk_calibrated"])
+        band = result["risk_band"]
+    except Exception as exc:
+        return html.P(f"Assessment unavailable: {exc}"), None, None
+
+    # Baseline (cognitive-only)
+    try:
+        base_p = float(baseline.predict_proba(p_df)[0])
+    except Exception:
+        base_p = None
+
+    # --- XAI ---
+    waterfall_data = [
+        {"feature_code": item["feature"], "clinical_label": item["label"],
+         "shap_impact": item["shap"], "patient_val": item["value"],
+         "is_imputed": item["is_unknown"]}
+        for item in result["shap"]
+    ]
+    top5_risk = [item for item in waterfall_data if item["shap_impact"] > 0][:5]
+    top5_prot = [item for item in waterfall_data if item["shap_impact"] < 0][:5]
+    imputed = [item for item in waterfall_data if item["is_imputed"]]
+    base_val = result["technical"]["base_value"]
+    final_lo = base_val + sum(result["technical"]["shap_values"])
+    narrative_text = result["summary"]
+
+    # --- Risk score cards ---
+    risk_color  = {
+        "Low": GREEN, "Moderate": AMBER,
+        "High": ROSE, "Very High": ROSE,
+    }.get(band, TEXT_MUTED)
+
+    score_cards = html.Div(
+        style={"display": "grid", "gridTemplateColumns": "repeat(4,1fr)", "gap": "16px"},
+        children=[
+            _kpi_card("Multimodal Risk", f"{prob*100:.1f}%", band, risk_color),
+            _kpi_card("Risk Band",    band,  "Classification", risk_color),
+            _kpi_card("Cognitive-only Baseline",
+                      f"{base_p*100:.1f}%" if base_p is not None else "N/A",
+                      "Single-modality", BLUE),
+            _kpi_card("SHAP Base Log-odds", f"{base_val:+.3f}",
+                      f"Final: {final_lo:+.3f}", VIOLET),
+        ],
+    )
+
+    # --- XAI panel ---
+    xai_content = _render_xai_panel(xai_tab, waterfall_data, top5_risk, top5_prot, imputed, base_val, final_lo)
+
+    return score_cards, xai_content, narrative_text
+
+
+def _kpi_card(title, value, sub, color):
+    return html.Div(style={**CARD_STYLE, "textAlign": "center"}, children=[
+        html.Div(title, style={"fontSize": "11px", "color": TEXT_MUTED,
+                               "fontWeight": "600", "textTransform": "uppercase",
+                               "letterSpacing": "0.5px", "marginBottom": "8px"}),
+        html.Div(value, style={"fontSize": "26px", "fontWeight": "900",
+                               "color": color, "lineHeight": "1"}),
+        html.Div(sub, style={"fontSize": "11px", "color": TEXT_MUTED, "marginTop": "6px"}),
+    ])
+
+
+def _render_xai_panel(tab, waterfall_data, top5_risk, top5_prot, imputed, base_val, final_lo):
+    if tab == "xai-waterfall":
+        return _waterfall_chart(waterfall_data, base_val, final_lo)
+    if tab == "xai-top5-risk":
+        return _top5_table(top5_risk, "Risk-Increasing Features", ROSE)
+    if tab == "xai-top5-prot":
+        return _top5_table(top5_prot, "Protective Factors", GREEN)
+    if tab == "xai-imputed":
+        return _imputed_table(imputed)
+    return html.P("Select an XAI sub-tab.")
+
+
+def _waterfall_chart(wf_items, base_val, final_lo):
+    if not wf_items:
+        return html.P("No SHAP data available.", style={"color": TEXT_MUTED})
+
+    labels = [FEATURE_CLINICAL_LABELS.get(e["feature_code"], e["feature_code"])
+              for e in wf_items]
+    values = [e["shap_impact"] for e in wf_items]
+    colors = [ROSE if v > 0 else GREEN for v in values]
+
+    # Build waterfall
+    measure = ["absolute"] + ["relative"] * len(values) + ["total"]
+    x       = ["Base log-odds"] + labels + ["Final log-odds"]
+    y       = [base_val] + values + [final_lo]
+    colors  = colors + [INDIGO]
+
+    fig = go.Figure(go.Waterfall(
+        orientation="h",
+        measure=measure,
+        x=y,
+        y=x,
+        connector={"line": {"color": BORDER_DEFAULT, "width": 1}},
+        decreasing={"marker": {"color": GREEN}},
+        increasing={"marker": {"color": ROSE}},
+        totals={"marker": {"color": INDIGO}},
+        text=[f"{v:+.3f}" for v in y],
+        textposition="outside",
+    ))
+    fig.add_vline(x=base_val, line_dash="dot",
+                  line_color=TEXT_MUTED,
+                  annotation_text=f"Base {base_val:+.3f}",
+                  annotation_position="top")
+    pl = {k: v for k, v in PLOT_LAYOUT.items() if k != "margin"}
+    fig.update_layout(**pl, margin=dict(l=220, r=60, t=36, b=36),
+                      height=max(300, 28 * len(wf_items) + 60),
+                      title="SHAP Waterfall — Feature Contributions to Log-Odds")
+    return dcc.Graph(figure=fig, config={"displayModeBar": False})
+
+
+def _top5_table(items, title, accent):
+    if not items:
+        return html.P(f"No {title.lower()} found.", style={"color": TEXT_MUTED})
 
     rows = []
-    for a in assessments:
-        bc = band_colors.get(a["risk_band"], "#f1f5f9")
-        tc = band_text.get(a["risk_band"], DARK)
-        rows.append(html.Div(style={
-            "backgroundColor": "#f8fafc", "border": "1px solid #e2e8f0",
-            "borderRadius": "12px", "padding": "16px 20px", "marginBottom": "12px",
+    for rank, e in enumerate(items, 1):
+        is_imp  = e.get("is_imputed", False)
+        imp_badge = html.Span(" ⚠ imputed", style={
+            "backgroundColor": AMBER + "20", "color": AMBER,
+            "fontSize": "10px", "padding": "2px 6px", "borderRadius": "4px",
+            "fontWeight": "700", "marginLeft": "6px",
+        }) if is_imp else ""
+
+        shap_v = e["shap_impact"]
+        bar_w  = min(100, abs(shap_v) / 0.5 * 100)   # scale: 0.5 log-odds = full bar
+
+        rows.append(html.Tr([
+            html.Td(f"#{rank}", style={"color": TEXT_MUTED, "fontSize": "12px", "padding": "10px 8px"}),
+            html.Td([
+                html.Span(e.get("clinical_label", e["feature_code"]),
+                          style={"fontWeight": "600", "color": TEXT_PRIMARY, "fontSize": "13px"}),
+                imp_badge,
+                html.Div(e.get("range_note", ""), style={
+                    "fontSize": "11px", "color": TEXT_MUTED, "marginTop": "2px"
+                }),
+            ], style={"padding": "10px 8px"}),
+            html.Td(e.get("display_val", str(e.get("patient_val", "—"))),
+                    style={"fontSize": "13px", "color": TEXT_SECONDARY, "padding": "10px 8px"}),
+            html.Td([
+                html.Div(style={
+                    "height": "8px", "borderRadius": "4px",
+                    "backgroundColor": accent, "opacity": "0.85",
+                    "width": f"{bar_w:.0f}%", "minWidth": "4px",
+                }),
+                html.Div(f"{shap_v:+.4f} log-odds",
+                         style={"fontSize": "10px", "color": TEXT_MUTED, "marginTop": "2px"}),
+            ], style={"padding": "10px 8px", "minWidth": "120px"}),
+            html.Td(e.get("narrative", "")[:120],
+                    style={"fontSize": "12px", "color": TEXT_SECONDARY,
+                           "maxWidth": "260px", "lineHeight": "1.5", "padding": "10px 8px"}),
+        ]))
+
+    return html.Div([
+        html.H4(title, style={"margin": "0 0 12px", "color": accent, "fontSize": "14px"}),
+        html.Table(
+            [
+                html.Thead(html.Tr([
+                    html.Th("#", style={"width": "32px"}),
+                    html.Th("Feature"),
+                    html.Th("Value"),
+                    html.Th("SHAP Impact"),
+                    html.Th("Clinical Note"),
+                ], style={"fontSize": "11px", "color": TEXT_MUTED,
+                          "textTransform": "uppercase", "fontWeight": "700"})),
+                html.Tbody(rows),
+            ],
+            style={
+                "width": "100%", "borderCollapse": "collapse",
+                "fontSize": "13px",
+            },
+        ),
+    ])
+
+
+def _imputed_table(imputed):
+    if not imputed:
+        return html.Div([
+            html.Span("✅", style={"fontSize": "24px"}),
+            html.P("No imputed or missing features detected for this patient.",
+                   style={"color": TEXT_MUTED, "marginTop": "8px"}),
+        ], style={"textAlign": "center", "padding": "24px"})
+
+    rows = []
+    for e in imputed:
+        rows.append(html.Tr([
+            html.Td([
+                html.Span("⚠", style={"color": AMBER, "marginRight": "6px"}),
+                html.Span(e.get("clinical_label", e["feature_code"]),
+                          style={"fontWeight": "600", "color": TEXT_PRIMARY}),
+            ], style={"padding": "10px 8px"}),
+            html.Td(e.get("display_val", "—"),
+                    style={"fontSize": "13px", "color": TEXT_SECONDARY, "padding": "10px 8px"}),
+            html.Td(f"{e['shap_impact']:+.4f}",
+                    style={"fontSize": "13px",
+                           "color": ROSE if e["shap_impact"] > 0 else GREEN,
+                           "fontWeight": "700", "padding": "10px 8px"}),
+            html.Td("Population-median imputation",
+                    style={"fontSize": "12px", "color": TEXT_MUTED, "padding": "10px 8px"}),
+        ]))
+
+    return html.Div([
+        html.Div(style={
+            "backgroundColor": AMBER + "15", "border": f"1px solid {AMBER}50",
+            "borderRadius": "8px", "padding": "10px 14px", "marginBottom": "14px",
         }, children=[
-            html.Div(style={"display":"flex","justifyContent":"space-between","alignItems":"flex-start"}, children=[
-                html.Div([
-                    html.Div(style={"display":"flex","alignItems":"center","gap":"10px","marginBottom":"6px"}, children=[
-                        html.Span(a["patient_label"], style={"fontWeight":"800","fontSize":"15px","color":SLATE}),
-                        html.Span(f"{a['risk_pct']:.1f}% ΓÇö {a['risk_band']}",
-                                  style={"backgroundColor":bc,"color":tc,"padding":"3px 10px",
-                                         "borderRadius":"8px","fontWeight":"700","fontSize":"12px"}),
-                    ]),
-                    html.Div(style={"display":"flex","gap":"16px","fontSize":"12px","color":MUTED}, children=[
-                        html.Span(f"Age: {int(a['age']) if a['age'] else 'ΓÇö'}"),
-                        html.Span(f"Sex: {a['sex'] or 'ΓÇö'}"),
-                        html.Span(f"Saved: {a['saved_at'][:16]}"),
-                    ]),
-                    html.Div(a["top_driver"],
-                             style={"fontSize":"12px","color":SLATE,"marginTop":"6px","fontStyle":"italic"}),
-                    html.Div(a["notes"] if a["notes"] else "No notes.",
-                             style={"fontSize":"12px","color":MUTED,"marginTop":"4px"}),
-                ]),
+            html.Span("⚠ ", style={"color": AMBER, "fontWeight": "700"}),
+            html.Span(f"{len(imputed)} feature(s) may have been imputed with population medians. "
+                      "Their SHAP contributions should be interpreted cautiously.",
+                      style={"fontSize": "13px", "color": TEXT_SECONDARY}),
+        ]),
+        html.Table(
+            [
+                html.Thead(html.Tr([
+                    html.Th("Feature"),
+                    html.Th("Imputed Value"),
+                    html.Th("SHAP Impact"),
+                    html.Th("Imputation Method"),
+                ], style={"fontSize": "11px", "color": TEXT_MUTED,
+                          "textTransform": "uppercase", "fontWeight": "700"})),
+                html.Tbody(rows),
+            ],
+            style={"width": "100%", "borderCollapse": "collapse"},
+        ),
+    ])
+
+
+# ════════════════════════════════════════════════════════════════════
+#  TAB 2 — CALIBRATION INSPECTOR
+# ════════════════════════════════════════════════════════════════════
+def render_calibration_inspector():
+    report  = evaluation_report()
+    mm_iso  = report.get("multimodal_calibrated", {}).get("isotonic", {})
+    mm_plat = report.get("multimodal_calibrated", {}).get("platt",    {})
+
+    fig_cal = go.Figure()
+    fig_cal.add_trace(go.Scatter(x=[0, 1], y=[0, 1], mode="lines", name="Perfect calibration"))
+    for method, bins in report.get("reliability_bins", {}).items():
+        fig_cal.add_trace(go.Scatter(x=[b["predicted"] for b in bins],
+                                     y=[b["observed"] for b in bins],
+                                     mode="lines+markers", name=method.title()))
+    fig_cal.update_layout(**PLOT_LAYOUT, title="Historical held-out reliability" if report else "Historical report unavailable",
+                          xaxis_title="Mean predicted probability", yaxis_title="Observed proxy fraction")
+
+    # Metric table rows
+    def _row(name, iso_v, plat_v):
+        return html.Tr([
+            html.Td(name, style={"padding": "8px 12px", "fontWeight": "600",
+                                 "color": TEXT_PRIMARY, "fontSize": "13px"}),
+            html.Td(metric_text(iso_v), style={"padding": "8px 12px",
+                                                "color": TEAL, "fontWeight": "700"}),
+            html.Td(metric_text(plat_v), style={"padding": "8px 12px",
+                                                 "color": VIOLET, "fontWeight": "700"}),
+        ])
+
+    metric_rows = [
+        _row("AUROC",   mm_iso.get("auroc"), mm_plat.get("auroc")),
+        _row("Brier",   mm_iso.get("brier_score"), mm_plat.get("brier_score")),
+        _row("ECE",     mm_iso.get("ece"),   mm_plat.get("ece")),
+        _row("F1",      mm_iso.get("f1"),    mm_plat.get("f1")),
+        _row("Accuracy",mm_iso.get("accuracy"), mm_plat.get("accuracy")),
+    ]
+
+    return html.Div([
+        html.Div(style={"display": "grid", "gridTemplateColumns": "2fr 1fr", "gap": "20px"}, children=[
+            card([dcc.Graph(figure=fig_cal, config={"displayModeBar": False})]),
+            card([
+                section_title("Historical held-out metrics", "📊"),
+                html.Table([
+                    html.Thead(html.Tr([
+                        html.Th("Metric"),
+                        html.Th("Isotonic", style={"color": TEAL}),
+                        html.Th("Platt",    style={"color": VIOLET}),
+                    ], style={"fontSize": "11px", "textTransform": "uppercase",
+                               "color": TEXT_MUTED, "fontWeight": "700"})),
+                    html.Tbody(metric_rows),
+                ], style={"width": "100%", "borderCollapse": "collapse"}),
             ]),
+        ]),
+    ])
+
+
+# ════════════════════════════════════════════════════════════════════
+#  TAB 3 — FAIRNESS AUDITOR
+# ════════════════════════════════════════════════════════════════════
+def render_historical_fairness():
+    fairness = evaluation_report().get("fairness", {})
+    rows = []
+    for key, label in (("sex_label", "Sex"), ("age_subgroup", "Age"), ("edu_subgroup", "Education")):
+        if key in fairness:
+            cells = [html.Td(label)]
+            for method in ("baseline", "isotonic"):
+                gap = fairness[key].get(method, {}).get("equalized_odds_gap")
+                cells.append(html.Td("Unavailable" if gap is None else str(gap)))
+            rows.append(html.Tr(cells))
+    return card([
+        section_title("Historical held-out equalized-odds gaps"),
+        html.Table([
+            html.Thead(html.Tr([html.Th("Grouping"), html.Th("Baseline"), html.Th("Isotonic")])),
+            html.Tbody(rows),
+        ]) if rows else html.P("Historical fairness metrics unavailable."),
+        html.P("Education disparity investigation blocked pending original prepared labels. "
+               "See Negative Tests for the historical NT-1 result."),
+    ])
+
+
+def render_fairness_auditor():
+    try:
+        probs  = svc.model.predict_proba(test_df)
+        y_true = test_df["dementia_risk"].values
+    except Exception:
+        return card([html.P("Could not compute predictions.", style={"color": ROSE})])
+
+    subgroup_cols = ["sex_label", "age_subgroup", "edu_subgroup"]
+    figs = []
+    for col in subgroup_cols:
+        if col not in test_df.columns:
+            continue
+        try:
+            audit = auditor.evaluate_subgroup_fairness(test_df, probs, col)
+            groups = audit.get("subgroups", {})
+            if not groups:
+                continue
+            g_names = list(groups.keys())
+            tprs    = [groups[g].get("tpr") or 0 for g in g_names]
+            fprs    = [groups[g].get("fpr") or 0 for g in g_names]
+
+            fig = go.Figure()
+            fig.add_trace(go.Bar(name="TPR", x=g_names, y=tprs,
+                                 marker_color=TEAL, opacity=0.85))
+            fig.add_trace(go.Bar(name="FPR", x=g_names, y=fprs,
+                                 marker_color=ROSE, opacity=0.85))
+            tpr_gap = audit.get("tpr_gap")
+            title_note = f" | TPR gap: {tpr_gap:.3f}" if tpr_gap is not None else ""
+            fig.update_layout(**PLOT_LAYOUT, barmode="group",
+                              title=f"Subgroup Fairness — {col}{title_note}",
+                              yaxis_title="Rate")
+            figs.append(card([dcc.Graph(figure=fig, config={"displayModeBar": False})]))
+        except Exception as e:
+            figs.append(card([html.P(f"Error for {col}: {e}", style={"color": ROSE})]))
+
+    return html.Div(figs if figs else [
+        card([html.P("No subgroup columns found in test set.", style={"color": TEXT_MUTED})])
+    ])
+
+
+# ════════════════════════════════════════════════════════════════════
+#  TAB 4 — NEGATIVE TESTS
+# ════════════════════════════════════════════════════════════════════
+def render_negative_tests():
+    results = evaluation_report().get("negative_tests", {}) if REVIEW_MODE else cached_neg
+    if not results:
+        return card([html.P("No negative test results cached.", style={"color": ROSE})])
+
+    rows = []
+    pass_count = sum(r.get("status") == "PASS" for r in results.values())
+    for name, r in results.items():
+        status_color = GREEN if r.get("status") == "PASS" else ROSE
+        status_icon  = "✅" if r.get("status") == "PASS" else "❌"
+        rows.append(html.Tr([
+            html.Td(f"{status_icon}", style={"fontSize": "16px", "padding": "10px 12px"}),
+            html.Td(name, style={"fontWeight": "600", "color": TEXT_PRIMARY,
+                                 "fontSize": "13px", "padding": "10px 12px"}),
+            html.Td(r.get("safe_behavior", ""), style={"fontSize": "12px",
+                                                   "color": TEXT_SECONDARY, "padding": "10px 12px"}),
+            html.Td(badge(r.get("status", "UNAVAILABLE"),
+                          status_color + "20", status_color),
+                    style={"padding": "10px 12px"}),
         ]))
 
     return card([
-        html.H3("≡ƒôï My Saved Patients", style={"marginTop":0,"color":INDIGO,"fontWeight":"700"}),
-        html.Div(style={"display":"flex","gap":"14px","marginBottom":"20px","flexWrap":"wrap"}, children=[
-            _kpi_chip(f"Total: {n_total} patients", INDIGO),
-            _kpi_chip(f"High/Very High Risk: {n_high}", ROSE),
-            _kpi_chip(f"Avg Risk: {avg_risk:.1f}%", AMBER),
-        ]),
-        html.Div(rows),
-        html.P("ΓÜá Patient data is stored locally only. No data leaves this machine.",
-               style={"fontSize":"11px","color":MUTED,"marginTop":"14px","fontStyle":"italic"}),
+        section_title(f"{'Historical held-out' if REVIEW_MODE else 'Current'} negative tests — {pass_count}/{len(results)} passing", "🧪"),
+        html.Table([
+            html.Thead(html.Tr([
+                html.Th("", style={"width": "36px"}),
+                html.Th("Test Name"),
+                html.Th("Details"),
+                html.Th("Status"),
+            ], style={"fontSize": "11px", "color": TEXT_MUTED,
+                       "textTransform": "uppercase", "fontWeight": "700"})),
+            html.Tbody(rows),
+        ], style={"width": "100%", "borderCollapse": "collapse"}),
     ])
 
 
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-# TAB 8 ΓÇö ADMIN (admin user only)
-# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
-def _layout_admin():
-    stats = get_all_stats()
-    per_doc = stats["per_doctor"]
-    fig = go.Figure(go.Bar(
-        x=[d["full_name"] for d in per_doc],
-        y=[d["n"] for d in per_doc],
-        marker_color=INDIGO, text=[d["n"] for d in per_doc], textposition="outside"
-    ))
-    fig.update_layout(title="Saved Assessments per Doctor",
-                      paper_bgcolor="rgba(0,0,0,0)",plot_bgcolor="rgba(0,0,0,0)",
-                      xaxis=dict(color=MUTED),yaxis=dict(color=MUTED,gridcolor="#e2e8f0"),
-                      font=dict(color=DARK,family="Plus Jakarta Sans, sans-serif"))
-    return card([
-        html.H3("≡ƒöæ Admin Panel", style={"marginTop":0,"color":INDIGO,"fontWeight":"700"}),
-        html.Div(style={"display":"flex","gap":"14px","marginBottom":"20px"}, children=[
-            _kpi_chip(f"Doctors registered: {stats['total_doctors']}", INDIGO),
-            _kpi_chip(f"Total assessments: {stats['total_assessments']}", MINT),
-            _kpi_chip(f"High-risk flagged: {stats['high_risk_count']}", ROSE),
+# ════════════════════════════════════════════════════════════════════
+#  TAB 5 — POPULATION ANALYTICS
+# ════════════════════════════════════════════════════════════════════
+def render_population_analytics():
+    # Risk distribution
+    try:
+        probs  = svc.model.predict_proba(test_df)
+        y_true = test_df["dementia_risk"].values
+
+        fig_dist = go.Figure()
+        fig_dist.add_trace(go.Histogram(x=probs[y_true == 0], name="No Dementia",
+                                        marker_color=TEAL, opacity=0.75,
+                                        nbinsx=30, histnorm="probability density"))
+        fig_dist.add_trace(go.Histogram(x=probs[y_true == 1], name="Dementia",
+                                        marker_color=ROSE, opacity=0.75,
+                                        nbinsx=30, histnorm="probability density"))
+        fig_dist.update_layout(**PLOT_LAYOUT, barmode="overlay",
+                               title="Risk Score Distribution by True Label",
+                               xaxis_title="Predicted Probability",
+                               yaxis_title="Density")
+    except Exception as e:
+        fig_dist = go.Figure()
+        fig_dist.add_annotation(text=str(e), showarrow=False)
+
+    # Feature-risk correlation heatmap (top 12 features)
+    try:
+        top_feats = all_feats[:12]
+        corr_data = test_df[top_feats + ["dementia_risk"]].corr()
+        risk_corr = corr_data["dementia_risk"].drop("dementia_risk")
+
+        fig_bar = go.Figure(go.Bar(
+            x=risk_corr.values,
+            y=[FEATURE_CLINICAL_LABELS.get(f, f) for f in risk_corr.index],
+            orientation="h",
+            marker_color=[ROSE if v > 0 else TEAL for v in risk_corr.values],
+            opacity=0.85,
+        ))
+        # Separate margin override (not duplicate with PLOT_LAYOUT)
+        pl_no_margin = {k: v for k, v in PLOT_LAYOUT.items() if k != "margin"}
+        fig_bar.update_layout(**pl_no_margin,
+                              margin=dict(l=200, r=30, t=36, b=36),
+                              title="Feature–Risk Correlation (Pearson)",
+                              xaxis_title="Correlation with Dementia Risk",
+                              height=400)
+    except Exception as e:
+        fig_bar = go.Figure()
+        fig_bar.add_annotation(text=str(e), showarrow=False)
+
+    # Prevalence by age group
+    try:
+        if "age_subgroup" in test_df.columns:
+            age_prev = (test_df.groupby("age_subgroup", observed=False)["dementia_risk"]
+                        .mean().reset_index())
+            fig_age = go.Figure(go.Bar(
+                x=age_prev["age_subgroup"],
+                y=age_prev["dementia_risk"],
+                marker_color=INDIGO, opacity=0.85,
+            ))
+            fig_age.update_layout(**PLOT_LAYOUT,
+                                  title="Dementia Prevalence by Age Group",
+                                  yaxis_title="Prevalence",
+                                  yaxis_tickformat=".0%")
+        else:
+            fig_age = go.Figure()
+            fig_age.add_annotation(text="age_subgroup column not found", showarrow=False)
+    except Exception as e:
+        fig_age = go.Figure()
+        fig_age.add_annotation(text=str(e), showarrow=False)
+
+    return html.Div([
+        html.Div(style={"display": "grid", "gridTemplateColumns": "1fr 1fr", "gap": "20px",
+                        "marginBottom": "20px"}, children=[
+            card([dcc.Graph(figure=fig_dist, config={"displayModeBar": False})]),
+            card([dcc.Graph(figure=fig_age,  config={"displayModeBar": False})]),
         ]),
-        dcc.Graph(figure=fig, style={"height":"340px"}),
-        html.P("All data stored in db/clinicians.db (local SQLite). "
-               "Real deployment requires HIPAA/GDPR controls.",
-               style={"fontSize":"11px","color":MUTED,"marginTop":"10px","fontStyle":"italic"}),
+        card([dcc.Graph(figure=fig_bar, config={"displayModeBar": False})]),
     ])
 
 
+# ── Entry point ──────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    print(f"Dashboard at http://{CFG['dashboard']['host']}:{CFG['dashboard']['port']}/")
-    print("Demo logins: dr_sharma/password123  dr_mehta/password123  admin/admin123")
-    app.run(host=CFG["dashboard"]["host"], port=CFG["dashboard"]["port"],
-            debug=CFG["dashboard"]["debug"])
+    app.run(debug=False, host="127.0.0.1", port=8050)

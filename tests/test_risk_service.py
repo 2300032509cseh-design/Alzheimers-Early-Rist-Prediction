@@ -97,3 +97,47 @@ def test_unknown_features_disclosed(risk_service):
     if not result.get("abstain") and not result.get("error"):
         # sexo was not provided — should appear as unknown
         assert "sexo" in result.get("unknown_features", [])
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), -float("inf"), None, "bad", object()])
+def test_invalid_cognitive_values_abstain(risk_service, bad_value):
+    row = {"recuerdo1": bad_value, "recuerdo2": 3, "visualscan": 25,
+           "orientacion": 2, "serial7": 3}
+    result = risk_service.predict(row)
+    assert result["abstain"] is True
+    assert "risk_calibrated" not in result
+    assert "recuerdo1" in result["reason"]
+
+
+def test_missing_cognitive_fields_abstain(risk_service):
+    result = risk_service.predict({"recuerdo1": 4, "recuerdo2": 3, "edad": 72})
+    assert result["abstain"] is True
+    assert "At least 4 valid cognitive scores" in result["reason"]
+
+
+def test_three_valid_cognitive_fields_abstain(risk_service):
+    result = risk_service.predict({"recuerdo1": 4, "recuerdo2": 3, "visualscan": 25})
+    assert result["abstain"] is True
+    assert "Received 3" in result["reason"]
+
+
+def test_four_valid_cognitive_fields_predict(risk_service):
+    row = {"recuerdo1": 4, "recuerdo2": 3, "visualscan": 25, "orientacion": 2}
+    result = risk_service.predict(row)
+    assert "abstain" not in result
+    assert "risk_calibrated" in result
+
+
+def test_out_of_range_cognitive_value_abstains(risk_service):
+    result = risk_service.predict({"recuerdo1": 9, "recuerdo2": 3, "visualscan": 25,
+                                   "orientacion": 2, "serial7": 3})
+    assert result["abstain"] is True
+    assert "between 0 and 8" in result["reason"]
+
+
+def test_dashboard_displays_abstention_without_risk(review_dashboard):
+    message, shap_panel, narrative = review_dashboard.update_patient_view(
+        1, None, None, None, None, None, None, "xai-waterfall"
+    )
+    assert message.children == "Prediction withheld. visualscan must be between 0 and 60."
+    assert "%" not in message.children
+    assert shap_panel is None and narrative is None

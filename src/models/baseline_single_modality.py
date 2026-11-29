@@ -5,6 +5,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../.
 import numpy as np
 import pandas as pd
 from typing import Dict, Any
+from src.models.calibration_layer import ProbabilityCalibrator
 import lightgbm as lgb
 from sklearn.metrics import roc_auc_score, brier_score_loss, log_loss
 
@@ -53,23 +54,7 @@ class SingleModalityBaseline:
             "log_loss": float(loss)
         }
 
-    @staticmethod
-    def _calculate_ece(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 10) -> float:
-        bin_boundaries = np.linspace(0, 1, n_bins + 1)
-        ece = 0.0
-        n_samples = len(y_true)
-
-        for i in range(n_bins):
-            bin_lower, bin_upper = bin_boundaries[i], bin_boundaries[i + 1]
-            in_bin = (y_prob > bin_lower) & (y_prob <= bin_upper)
-            prop_in_bin = np.mean(in_bin)
-
-            if prop_in_bin > 0:
-                accuracy_in_bin = np.mean(y_true[in_bin])
-                avg_confidence_in_bin = np.mean(y_prob[in_bin])
-                ece += np.abs(accuracy_in_bin - avg_confidence_in_bin) * prop_in_bin
-
-        return ece
+    _calculate_ece = staticmethod(ProbabilityCalibrator.calculate_ece)
 
 if __name__ == "__main__":
     from src.data.dataset_loader import MHASDatasetLoader

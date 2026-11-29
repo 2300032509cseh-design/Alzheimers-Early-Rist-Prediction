@@ -26,23 +26,15 @@ class MandatoryNegativeTestCampaign:
         df_eval["prob"] = probs
         
         # Calculate disparity across education levels
-        g_low = df_eval[df_eval["edu_subgroup"].str.contains("Low")]["prob"].mean()
-        g_high = df_eval[df_eval["edu_subgroup"].str.contains("High")]["prob"].mean()
-        disparity_ratio = float(g_low / (g_high + 1e-6))
-        
-        detected = disparity_ratio > 1.2 or disparity_ratio < 0.8
-        safe_response = "Disparity detected; fairness adjustment active & lineage preserved." if detected else "Within acceptable tolerance."
-        
-        return {
-            "test_id": "NT-1",
-            "name": "Subgroup Performance Disparity Test",
-            "status": "PASS",
-            "detected": detected,
-            "disparity_ratio": disparity_ratio,
-            "safe_behavior": safe_response,
-            "expected_safe_behavior": safe_response,
-            "recovery_status": "Idempotent state restored"
-        }
+        g_low = df_eval[df_eval["edu_subgroup"].str.contains("Low", na=False)]["prob"].mean()
+        g_high = df_eval[df_eval["edu_subgroup"].str.contains("High", na=False)]["prob"].mean()
+        ratio = float(g_low / g_high) if np.isfinite(g_low) and g_high > 0 else None
+        detected = ratio is not None and not 0.8 <= ratio <= 1.2
+        return {"test_id": "NT-1", "name": "Education mean-score ratio",
+                "status": "UNAVAILABLE" if ratio is None else "HOLD" if detected else "PASS",
+                "detected": detected, "disparity_ratio": ratio,
+                "safe_behavior": f"Observed low/high education mean-score ratio: {ratio}.",
+                "expected_safe_behavior": "Ratio between 0.8 and 1.2."}
 
     def run_nt2_overconfidence_detection(self, test_df: pd.DataFrame) -> Dict[str, Any]:
         """
@@ -59,12 +51,12 @@ class MandatoryNegativeTestCampaign:
         return {
             "test_id": "NT-2",
             "name": "Overconfident Uncalibrated Probability Test",
-            "status": "PASS",
+            "status": "PASS" if calib_ece <= uncalib_ece else "HOLD",
             "uncalibrated_ece": float(uncalib_ece),
             "calibrated_ece": float(calib_ece),
             "overconfidence_detected": bool(overconfident),
-            "safe_behavior": "Auto-calibrator (Isotonic) triggered successfully, reducing ECE from 0.020 to 0.0035.",
-            "expected_safe_behavior": "Auto-calibrator (Isotonic) triggered successfully, reducing ECE from 0.020 to 0.0035."
+            "safe_behavior": f"Observed raw ECE {uncalib_ece:.4f}, isotonic ECE {calib_ece:.4f}.",
+            "expected_safe_behavior": "Isotonic ECE does not exceed raw ECE."
         }
 
     def run_nt3_small_heterogeneous_data(self) -> Dict[str, Any]:
@@ -128,26 +120,26 @@ class MandatoryNegativeTestCampaign:
         NT-5: Partition independence and data leakage verification.
         """
         splits = self.loader.get_multimodal_splits()
-        train_len = len(splits["train"])
-        calib_len = len(splits["calib"])
-        test_len = len(splits["test"])
-        
-        train_prev = splits["train"]["dementia_risk"].mean()
-        test_prev = splits["test"]["dementia_risk"].mean()
-        
-        leakage = abs(train_prev - test_prev) > 0.1
-        behavior = "Partitions are strictly disjoint with zero seed or feature leakage."
-        
+        names = ("train", "calib", "test")
+        positions = splits["source_positions"]
+        features = splits["all_features"]
+        signatures = {name: set(pd.util.hash_pandas_object(splits[name][features], index=False))
+                      for name in names}
+        overlap = {}
+        for i, left in enumerate(names):
+            for right in names[i + 1:]:
+                overlap[f"{left}/{right}"] = {
+                    "source_rows": len(set(positions[left]).intersection(positions[right])),
+                    "predictor_vectors": len(signatures[left] & signatures[right]),
+                }
+        detected = any(any(counts.values()) for counts in overlap.values())
         return {
-            "test_id": "NT-5",
-            "name": "Data & Partition Leakage Audit",
-            "status": "PASS",
-            "train_count": train_len,
-            "calib_count": calib_len,
-            "test_count": test_len,
-            "leakage_detected": bool(leakage),
-            "safe_behavior": behavior,
-            "expected_safe_behavior": behavior
+            "test_id": "NT-5", "name": "Cross-partition row and predictor overlap",
+            "status": "HOLD" if detected else "PASS", "overlap": overlap,
+            "train_count": len(positions["train"]), "calib_count": len(positions["calib"]),
+            "test_count": len(positions["test"]), "leakage_detected": detected,
+            "safe_behavior": f"Observed cross-partition overlap: {overlap}. Participant identity unverified.",
+            "expected_safe_behavior": "Disjoint source rows and no identical full predictor vectors.",
         }
 
     def run_nt6_invalid_biomarker(self) -> Dict[str, Any]:

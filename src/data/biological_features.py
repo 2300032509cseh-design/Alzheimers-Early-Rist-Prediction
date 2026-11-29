@@ -31,6 +31,7 @@ def add_simulated_biological_block(
     seed: int = 42,
     cog_col: str = "composite_cog_score",
     age_col: str = "edad",
+    reference: pd.DataFrame = None,
 ) -> pd.DataFrame:
     """
     Adds 5 simulated plasma-biomarker columns + a lineage tag to *df* (in-place copy).
@@ -57,11 +58,15 @@ def add_simulated_biological_block(
     n = len(df)
 
     # ── Standardised drivers ────────────────────────────────────────────────
-    age_vals = pd.to_numeric(df[age_col], errors="coerce").fillna(df[age_col].median() if df[age_col].dtype != object else 70.0)
+    reference = df if reference is None else reference
+    age_ref = pd.to_numeric(reference[age_col], errors="coerce")
+    age_fill = age_ref.median() if reference[age_col].dtype != object else 70.0
+    age_ref = age_ref.fillna(age_fill)
+    cog_ref = pd.to_numeric(reference[cog_col], errors="coerce").fillna(0.0)
+    age_vals = pd.to_numeric(df[age_col], errors="coerce").fillna(age_fill)
     cog_vals = pd.to_numeric(df[cog_col], errors="coerce").fillna(0.0)
-
-    age_z = (age_vals - age_vals.mean()) / (age_vals.std() + 1e-8)
-    cog_z = (cog_vals - cog_vals.mean()) / (cog_vals.std() + 1e-8)
+    age_z = (age_vals - age_ref.mean()) / (age_ref.std() + 1e-8)
+    cog_z = (cog_vals - cog_ref.mean()) / (cog_ref.std() + 1e-8)
 
     # Latent "pathology" factor: higher with older age, lower with better cognition
     pathology = 0.6 * age_z.values - 0.4 * cog_z.values + rng.normal(0, 1, n)

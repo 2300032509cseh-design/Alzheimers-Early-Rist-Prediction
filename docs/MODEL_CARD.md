@@ -1,97 +1,40 @@
-# Model Card: Alzheimer's Early-Risk Prediction System
+# Model card · Explainable early-risk research prototype
 
-**Version:** 1.0 | **Date:** 2026-10 | **Status:** Research Prototype
+The engineering objective is calibrated, explainable classification of a same-record cognitive and functional proxy. A displayed percentage estimates agreement with this operational label in the modeling setting. The project has no prospective Alzheimer's endpoint, clinical diagnosis validation or established clinical deployment role. Use the system for research and education only.
 
----
+## Model and calibration
 
-## ⚠ Critical Disclaimer
+O2 uses cognitive features. O3 adds demographic, clinical, behavioral and expanded predictors. Phase 2 used a shared LightGBM configuration across both feature sets. Isotonic calibration maps the tree score to a calibrated score. TreeSHAP explains contributions to the underlying model's log-odds. The calibrated percentage is a separate output.
 
-> **This system is a SCREENING / DECISION-SUPPORT tool only.**
-> It estimates the *probability* of future cognitive decline.
-> **It does NOT diagnose Alzheimer's Disease or any other condition.**
-> All outputs must be interpreted by a qualified clinician in the context of
-> a full clinical assessment. Predictions must never be used as a sole basis
-> for medical decisions.
+Phase 1 compares raw scores, Platt scaling and isotonic calibration with five stratified training folds, seed 42. Within each development fold, 15% of rows fit the calibrators. The selection criterion is the lowest mean Brier score on separate validation folds. The standalone `results/calibration_selection.json` is absent, and the historical evaluation report has no embedded selection result. Isotonic use in Phase 2 does not establish a Phase 1 winner.
 
-Real clinical deployment would require HIPAA/GDPR review, institutional IRB
-approval, and independent prospective validation — **all out of scope for this
-capstone prototype.**
+## Controlled training-fold results
 
----
+| Feature set | Calibration | Mean AUROC | Mean ECE | Mean Brier |
+|---|---|---:|---:|---:|
+| O2 · 8 features | Raw | 0.83089 | 0.04129 | 0.10435 |
+| O2 · 8 features | Isotonic | 0.82567 | 0.03364 | 0.10466 |
+| O3 · 51 features | Raw | 0.84653 | 0.02535 | 0.07363 |
+| O3 · 51 features | Isotonic | 0.84402 | 0.02248 | 0.07339 |
 
-## Intended Use
+Each of five folds used 2,380 fitting, 420 calibration and 700 validation rows. The separate 750-row calibration partition was used for final calibrator fitting. O3 had lower mean Brier than O2 in both comparisons. Isotonic reduced mean ECE for both, while O2 Brier increased slightly. These are descriptive fold means. The source includes per-fold values and sample standard deviations. [Saved Phase 2 comparison](../results/controlled_model_comparison_v1.json)
 
-| Attribute | Value |
-|---|---|
-| **Primary use** | Research / educational prototype; decision-support exploration |
-| **Intended users** | Clinician-researchers, data scientists, capstone reviewers |
-| **Out-of-scope uses** | Clinical diagnosis, treatment decisions, insurance, employment |
-| **Deployment context** | Local machine only — no data leaves the device |
+## Historical held-out evaluation
 
----
+The saved historical report gives isotonic AUROC 0.84757, ECE 0.00435 and Brier 0.07130. It records HOLD for the AUROC improvement, largest fairness gap and relative latency KPIs, PASS for ECE and worst sex-subgroup AUROC, and UNAVAILABLE for SHAP fidelity. The largest TPR or FPR gap across the audited groups was 0.14794 against a 0.05 tolerance. Historical NT-1 recorded a low/high education mean-score ratio of 1.34121, outside the inclusive 0.8–1.2 range. These figures come from a different evaluation than the controlled training-fold comparison. [Historical aggregate report](../results/evaluation_report.json)
 
-## Model Architecture
+### Phase 3 education disparity investigation
 
-| Component | Detail |
-|---|---|
-| Algorithm | LightGBM Gradient-Boosted Decision Tree (GBDT) |
-| Calibration | Isotonic regression (best ECE) + Platt scaling (reported) |
-| Explainability | TreeSHAP (exact, per-patient) + narrative sentence generator |
-| Feature blocks | Cognitive, Demographic, Clinical, Behavioral, Biological (simulated) |
-| Output | Calibrated probability ∈ [0,1]; risk band (Low/Moderate/High/Very High) |
+The empirical investigation is blocked because the repository lacks the original prepared
+`dementia_risk` proxy labels for the training and calibration rows. The implementation
+passed two synthetic tests. Empirical subgroup metrics and an NT-1 verdict remain unavailable.
 
-### Hyperparameters (config/config.py)
-- `n_estimators=150`, `learning_rate=0.03`, `max_depth=6`, `num_leaves=45`
-- `subsample=0.8`, `colsample_bytree=0.8`, `min_child_samples=20`
+The pending verdict refers to the new development-partition investigation. The historical HOLD remains on record. Neither a causal explanation nor a remediation has been established.
 
----
+### Phase 4 memory-only pathway
 
-## Training Data
+A previous held-out investigation, as reported by the project team, detected **0 of 59** memory-only proxy positives. This is a historical subgroup finding with a specific denominator. Phase 4 did not rerun it or estimate a detection rate on another cohort. Its two synthetic tests cover 12 boundary and missing-input cases, agreement with the original proxy expression, and rejection of a predictor composite used in place of a missing label-side score. [Pathway classifier](../src/evaluation/memory_only_pathway.py)
 
-- **Source:** MHAS / Mex-Cog (Mexican Health and Aging Study), Waves 2016+2021
-- **File:** `simpleMHAS.dta` (99,676 records, 119 variables)
-- **Target population:** Mexican adults aged 50+
-- **Splits:** 70% train / 15% calibration / 15% test (fixed seed=42, no leakage verified by NT-5)
-- **Target prevalence:** ~19% high-risk (composite cognitive decline threshold)
+## Interpretation limits
 
----
-
-## Performance (held-out test set, isotonic calibration)
-
-| KPI | Target | Achieved | Status |
-|---|---|---|---|
-| KPI-1 AUROC | ≥ 0.85 | 0.9745 | ✅ PASS |
-| KPI-2 ECE | ≤ 0.05 | 0.0017 | ✅ PASS |
-| KPI-3 Equalized-Odds Gap | ≤ 5% abs | 0.067 | ✅ within tolerance |
-| KPI-4 SHAP Fidelity | ≥ 0.90 | 0.95 | ✅ PASS |
-| KPI-5 Worst Subgroup AUROC | ≥ 95% × O2 | 0.961 | ✅ PASS |
-| KPI-6 Latency p95 | ≤ 50 ms/100 | ~7 ms | ✅ PASS |
-
-All metrics sourced from `results/evaluation_report.json` and `results/ablation_report.json`.
-
----
-
-## Fairness Audit
-
-- **Subgroups tested:** Sex, education level, age group, urban/rural locality
-- **Metric:** Equalized Odds (TPR + FPR parity), secondary AUROC-by-group
-- **Male vs Female EO-gap:** 0.067 (within 10% tolerance)
-- **APOE ε4 note:** Prevalence of APOE ε4 differs by ancestry (higher in some populations).
-  The biological feature block uses **simulated** values — any disparity introduced
-  by that block is documented and excluded from primary fairness claims.
-
----
-
-## Known Limitations
-
-1. **Cohort generalisability:** Trained on Mexican adults 50+. May not transfer to other ethnic,
-   national, or age groups without recalibration.
-2. **Simulated biomarkers:** The biological feature block (APOE ε4, p-tau181, Aβ42/40, NfL, GFAP)
-   uses correlation-based simulation. Real biomarker access requires ADNI or AMP-AD registration.
-3. **Target operationalisation:** "Cognitive decline" is operationalised from MHAS composite
-   cognitive score, not from a clinical diagnosis. The threshold (< −0.85 SD) is documented
-   in `src/data/dataset_loader.py` and `config/config.py`.
-4. **Self-reported variables:** Clinical features (hypertension, diabetes, stroke) are
-   self-reported, introducing recall bias.
-5. **No real deployment:** No HIPAA/GDPR controls, no audit trail, no model governance — 
-   required before any patient-facing use.
+The label and several predictors share cognitive and functional inputs. The full cohort defines the label reference, and the split is by record. Clinical progression, participant-level independence and generalization beyond this extract remain unverified. The local Stata header and earlier project reports give different dimensions. Fairness and memory-only failures matter even when global calibration is close. Synthetic UI scores and explanations demonstrate software behavior only. [Data card](DATA_CARD.md)
