@@ -37,6 +37,100 @@ def test_synthetic_dashboard(review_dashboard):
     assert "Prediction withheld" in invalid.children and panel is None and narrative is None
 
 
+def test_manual_patient_submission(review_dashboard, monkeypatch):
+    ui = review_dashboard
+    client = ui.app.server.test_client()
+    deps = client.get("/_dash-dependencies").get_json()
+    callback = next(dep for dep in deps if dep["output"] == "manual-result.children")
+    assert callback["inputs"] == [{"id": "manual-submit", "property": "n_clicks"}]
+    assert callback["prevent_initial_call"]
+    keys = ["recuerdo1", "recuerdo2", "orientacion", "serial7", "visualscan",
+            "edad", "educacion", "n_sint_depr"]
+    assert callback["state"] == [{"id": f"manual-{key}", "property": "value"} for key in keys]
+
+    calls = []
+    predict = ui.svc.predict
+
+    def record(row):
+        result = predict(row)
+        calls.append((row.copy(), result))
+        return result
+
+    monkeypatch.setattr(ui.svc, "predict", record)
+    assert "Manual Patient Entry" in str(ui.render_patient_calculator())
+    assert "patient-selector" in str(ui.select_calculator_mode("examples"))
+    form = ui.select_calculator_mode("manual")
+    inputs = [node for node in form._traverse() if isinstance(node, ui.dcc.Input)]
+    assert [node.id for node in inputs] == [f"manual-{key}" for key in keys]
+    assert all(getattr(node, "value", None) is None and node.type == "text" for node in inputs)
+    assert ui.analyse_manual_patient(0, *(["0"] * 8)) is None
+    assert not calls
+
+    def submit(clicks, values):
+        response = client.post("/_dash-update-component", json={
+            "output": callback["output"], "outputs": {"id": "manual-result", "property": "children"},
+            "inputs": [dict(callback["inputs"][0], value=clicks)],
+            "state": [dict(dep, value=value) for dep, value in zip(callback["state"], values, strict=True)],
+            "changedPropIds": ["manual-submit.n_clicks"],
+        })
+        assert response.status_code == 200
+        return response.get_json()["response"]["manual-result"]["children"]
+
+    values = ["0", "4.50", "2", "3", "", "70", "0", None]
+    rendered = submit(1, values)
+    assert len(calls) == 1
+    row, expected = calls[0]
+    assert row == {"recuerdo1": 0, "recuerdo2": 4.5, "orientacion": 2,
+                   "serial7": 3, "edad": 70, "educacion": 0}
+    assert set(expected["unknown_features"]) == {"visualscan", "n_sint_depr"}
+    patient = ui.pd.DataFrame([{key: row.get(key, ui.svc.training_medians[key]) for key in keys}])
+    raw_probability = ui.svc.model.predict_uncalibrated(patient)
+    calibrated = ui.svc.model.isotonic_calibrator.calibrate(raw_probability)[0]
+    assert expected["risk_raw"] == pytest.approx(raw_probability[0])
+    assert expected["risk_calibrated"] == pytest.approx(calibrated)
+    children = rendered["props"]["children"]
+    table = next(node for node in children if node["type"] == "Table")
+    rows = table["props"]["children"]["props"]["children"]
+    assert [tr["props"]["children"][1]["props"]["children"] for tr in rows] == [
+        "0", "4.50", "2", "3", "Not provided", "70", "0", "Not provided"]
+    text = json.dumps(rendered)
+    assert f"{100 * expected['risk_calibrated']:.1f}%" in text and expected["risk_band"] in text
+    assert "Synthetic research demonstration" in text and "no diagnostic use" in text
+    trace = next(node for node in children if node["type"] == "Graph")["props"]["figure"]["data"][0]
+    assert trace["type"] == "waterfall"
+    assert trace["x"][0] == pytest.approx(expected["technical"]["base_value"])
+    assert trace["x"][1:-1] == pytest.approx([item["shap"] for item in expected["shap"]])
+    assert sum(trace["x"][:-1]) == pytest.approx(trace["x"][-1])
+    raw = expected["risk_raw"]
+    assert trace["x"][-1] == pytest.approx(np.log(raw / (1 - raw)))
+    for direction, sign in [("increase", 1), ("decrease", -1)]:
+        item = max(expected["shap"], key=lambda i: sign * i["shap"])
+        assert sign * item["shap"] > 0
+        source = " (imputed)" if item["is_unknown"] else ""
+        sentence = f"Largest {direction}: {item['label']}{source} ({item['shap']:+.4f} log-odds)."
+        assert sentence in [node["props"]["children"] for node in children if node["type"] == "P"]
+
+    for key, invalid in [("edad", "91"), ("educacion", "1.5"), ("recuerdo1", "bad"),
+                         ("recuerdo1", "NaN"), ("orientacion", "-1")]:
+        changed = values.copy()
+        changed[keys.index(key)] = invalid
+        replacement = json.dumps(submit(2, changed))
+        assert "Largest increase" not in replacement and "Largest decrease" not in replacement
+        assert "Prediction withheld" in replacement
+        assert "Graph" not in replacement and "Calibrated synthetic estimate" not in replacement
+    assert len(calls) == 1
+    insufficient = json.dumps(submit(3, ["0", "4", "2", "", "", "", "", ""]))
+    assert "Received 3" in insufficient and "Prediction withheld" in insufficient
+    assert "Graph" not in insufficient and "Calibrated synthetic estimate" not in insufficient
+    assert "Largest increase" not in insufficient and "Largest decrease" not in insufficient
+    assert len(calls) == 2
+    assert "Graph" in json.dumps(submit(4, values))
+    fresh_form = ui.select_calculator_mode("manual")
+    assert all(getattr(node, "value", None) is None for node in fresh_form._traverse()
+               if isinstance(node, ui.dcc.Input))
+    assert len(calls) == 3
+
+
 def test_temporary_clinician_workflow(monkeypatch, tmp_path, load_module):
     # Redirect even the schema initialization that runs at module import.
     connect = sqlite3.connect

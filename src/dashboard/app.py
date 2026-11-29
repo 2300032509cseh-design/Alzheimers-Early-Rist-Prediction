@@ -1,4 +1,4 @@
-"""
+﻿"""
 Alzheimer's Early Risk Prediction Dashboard
 ============================================
 Run:  python src/dashboard/app.py  →  http://127.0.0.1:8050/
@@ -257,6 +257,127 @@ def render_tab(tab):
 #  TAB 1 — PATIENT CALCULATOR
 # ════════════════════════════════════════════════════════════════════
 def render_patient_calculator():
+    if not REVIEW_MODE:
+        return render_example_calculator()
+    return html.Div([
+        dcc.RadioItems(
+            id="calculator-mode",
+            options=[{"label": "Patient examples", "value": "examples"},
+                     {"label": "Manual Patient Entry", "value": "manual"}],
+            value="examples", inline=True, labelStyle={"marginRight": "20px"},
+        ),
+        html.Div(id="calculator-body", style={"marginTop": "16px"}),
+    ])
+
+
+MANUAL_FIELDS = (
+    # Key, label, inclusive minimum and maximum, whole numbers only
+    ("recuerdo1", "Immediate verbal learning", 0, 8, False),
+    ("recuerdo2", "Delayed verbal recall", 0, 8, False),
+    ("orientacion", "Orientation", 0, 3, True),
+    ("serial7", "Serial sevens", 0, 5, True),
+    ("visualscan", "Visual scanning", 0, 60, True),
+    ("edad", "Age in years", 50, 90, True),
+    ("educacion", "Education in years", 0, 20, True),
+    ("n_sint_depr", "Depressive symptoms", 0, 9, True),
+)
+
+
+def render_manual_form():
+    fields = []
+    for key, label, low, high, whole in MANUAL_FIELDS:
+        field_id = f"manual-{key}"
+        fields.append(html.Div([
+            html.Label(f"{label} ({low} to {high})", htmlFor=field_id),
+            # A text control keeps malformed entries distinguishable from blanks.
+            dcc.Input(id=field_id, type="text", inputMode="numeric" if whole else "decimal",
+                      autoComplete="off", style={"display": "block", "width": "100%"}),
+        ]))
+    return card([
+        section_title("Manual Patient Entry"),
+        html.P("Enter at least four of the five cognitive scores. Leave unknown values blank. "
+               "Age 50 to 90 matches the synthetic examples. Use synthetic details only."),
+        html.Div(fields, style={"display": "grid", "gap": "12px",
+                                "gridTemplateColumns": "repeat(auto-fit, minmax(200px, 1fr))"}),
+        html.Button("Analyse Patient", id="manual-submit", n_clicks=0, style={"marginTop": "16px"}),
+        html.Div(id="manual-result", **{"aria-live": "polite"}),
+    ])
+
+
+def analyse_manual_patient(clicks, *values):
+    if not REVIEW_MODE or not clicks:
+        return None
+    row, errors, submitted = {}, [], []
+    for (key, label, low, high, whole), value in zip(MANUAL_FIELDS, values, strict=True):
+        raw = "" if value is None else str(value).strip()
+        submitted.append(html.Tr([html.Th(label), html.Td(raw if raw else "Not provided")]))
+        if not raw:
+            continue
+        try:
+            number = float(raw)
+        except ValueError:
+            errors.append(f"{label} requires a number.")
+            continue
+        if not np.isfinite(number) or not low <= number <= high or (whole and not number.is_integer()):
+            kind = "a whole number" if whole else "a finite number"
+            errors.append(f"{label} requires {kind} from {low} to {high}.")
+            continue
+        row[key] = number
+
+    output = [html.H4("Last submitted patient"), html.Table(html.Tbody(submitted))]
+    if errors:
+        output.append(html.P("Prediction withheld. " + " ".join(errors)))
+        return html.Div(output)
+    try:
+        result = svc.predict(row)
+    except Exception:
+        return html.Div(output + [html.P("Assessment unavailable. No estimate was generated.")])
+    if result.get("abstain") or result.get("error"):
+        return html.Div(output + [html.P(result.get("reason") or " ".join(result["messages"]))])
+
+    items = result["shap"]
+    chart_items = [{"feature_code": item["feature"], "shap_impact": item["shap"]} for item in items]
+    base = result["technical"]["base_value"]
+    final = base + sum(result["technical"]["shap_values"])
+    output.extend([
+        html.H4("Synthetic research demonstration"),
+        html.P("This model illustrates a synthetic outcome and has no diagnostic use."),
+        _kpi_card("Calibrated synthetic estimate", f"{result['risk_calibrated'] * 100:.1f}%",
+                  result["risk_band"], INDIGO),
+        html.P("Positive contributions raise the tree model's raw log-odds; negative contributions lower them. "
+               "The percentage above includes isotonic calibration."),
+        _waterfall_chart(chart_items, base, final),
+    ])
+    for increasing in (True, False):
+        candidates = [i for i in items if (i["shap"] > 0 if increasing else i["shap"] < 0)]
+        direction = "increase" if increasing else "decrease"
+        if candidates:
+            driver = max(candidates, key=lambda i: abs(i["shap"]))
+            source = " (imputed)" if driver["is_unknown"] else ""
+            output.append(html.P(f"Largest {direction}: {driver['label']}{source} "
+                                 f"({driver['shap']:+.4f} log-odds)."))
+        else:
+            output.append(html.P(f"No feature contributed an {direction}." if increasing else
+                                 "No feature contributed a decrease."))
+    if result["unknown_features"]:
+        names = [label for key, label, *_ in MANUAL_FIELDS if key in result["unknown_features"]]
+        output.append(html.P("Filled with synthetic training medians: " + ", ".join(names)))
+    return html.Div(output)
+
+
+if REVIEW_MODE:
+    @app.callback(Output("calculator-body", "children"), Input("calculator-mode", "value"))
+    def select_calculator_mode(mode):
+        return render_manual_form() if mode == "manual" else render_example_calculator()
+
+    app.callback(
+        Output("manual-result", "children"), Input("manual-submit", "n_clicks"),
+        *[State(f"manual-{key}", "value") for key, *_ in MANUAL_FIELDS],
+        prevent_initial_call=True,
+    )(analyse_manual_patient)
+
+
+def render_example_calculator():
     return html.Div([
         # Controls row
         html.Div(style={"display": "grid", "gridTemplateColumns": "1fr 1fr", "gap": "20px", "marginBottom": "20px"}, children=[
