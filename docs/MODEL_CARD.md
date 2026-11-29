@@ -1,12 +1,16 @@
 # Model card · Explainable early-risk research prototype
 
-The engineering objective is calibrated, explainable classification of a same-record cognitive and functional proxy. A displayed percentage estimates agreement with this operational label in the modeling setting. The project has no prospective Alzheimer's endpoint, clinical diagnosis validation or established clinical deployment role. Use the system for research and education only.
+The engineering objective is calibrated, explainable classification of a same-record cognitive and functional proxy. The historical research model estimated agreement with this operational label. The review calculator displays a percentage for a fabricated outcome. The project has no prospective Alzheimer's endpoint, clinical diagnosis validation or established clinical deployment role. Use the system for research and education only.
 
 ## Model and calibration
 
 O2 uses cognitive features. O3 adds demographic, clinical, behavioral and expanded predictors. Phase 2 used a shared LightGBM configuration across both feature sets. Isotonic calibration maps the tree score to a calibrated score. TreeSHAP explains contributions to the underlying model's log-odds. The calibrated percentage is a separate output.
 
-Phase 1 compares raw scores, Platt scaling and isotonic calibration with five stratified training folds, seed 42. Within each development fold, 15% of rows fit the calibrators. The selection criterion is the lowest mean Brier score on separate validation folds. The standalone `results/calibration_selection.json` is absent, and the historical evaluation report has no embedded selection result. Isotonic use in Phase 2 does not establish a Phase 1 winner.
+Phase 1 compares raw scores, Platt scaling and isotonic calibration with five stratified training folds, seed 42. Within each development fold, 15% of rows fit the calibrators. The selection criterion is the lowest mean Brier score on separate validation folds. The saved selection report identifies isotonic as the winner. It records validation scores and the method choice. Reapplying that calibration to an individual prediction requires the fitted threshold arrays, which were not recovered. [Calibration selection report](../results/calibration_selection.json)
+
+## Model-artifact availability and individual prediction reproducibility
+
+Historical evaluation metrics remain available in the saved reports. The local recovery search found no verified copy of the fitted 51-feature O3 booster, its fitted calibrator or its training-derived preprocessing state. The available evidence cannot reproduce exact historical patient scores or SHAP explanations. Phase 6B performed no retraining and produced no replacement model. [Recovery status](PHASE_6B_RECOVERY_STATUS.md)
 
 ## Controlled training-fold results
 
